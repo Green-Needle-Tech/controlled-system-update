@@ -2,7 +2,7 @@
 name: controlled-system-update
 description: "Safely stage and verify Linux, Docker, and Hermes updates"
 author: Green-Needle-Tech
-version: 4.0.0
+version: 4.2.0
 platforms: [linux]
 metadata:
   hermes:
@@ -13,7 +13,7 @@ metadata:
 
 # Controlled System Update
 
-Expert Linux sysadmin/SRE procedure for comprehensive server updates: OS packages, Snap, Docker images, Hermes Agent (via supported updater), Hermes hub skills, and optional Python/uv tools and npm globals. Two modes: **automatic** (daily, unattended, Telegram on failure only) and **manual** (staged, compatibility-checked, interactive).
+Expert Linux sysadmin/SRE procedure for comprehensive server updates: OS packages, Snap, Docker images, Hermes Agent (via supported updater), Hermes hub skills, and optional Python/uv tools, npm globals, and Hindsight memory server. Two modes: **automatic** (daily, unattended, Telegram on failure only) and **manual** (staged, compatibility-checked, interactive).
 
 ## When to Use
 
@@ -44,13 +44,14 @@ Runs daily at 01:00 SGT (Asia/Singapore) via systemd timer. No user intervention
 ### What gets updated automatically (defaults)
 
 1. **OS packages** — apt update + upgrade (dist-upgrade and autoremove are opt-in)
-   A **compulsory reboot** is scheduled after every run
-2. **Snap packages** — snap refresh (if snap is installed)
-3. **Docker images** — pulls latest images for all running containers, recreates via Compose if changed, prunes dangling images
+   A **compulsory reboot** is scheduled after every run (`REBOOT_MODE=always`)
+2. **Snap packages** — snap refresh (if snap and snapd are active)
+3. **Docker images** — pulls latest images for all running containers, recreates via Compose only when changed, prunes dangling images
 4. **Hermes Agent** — `hermes update --yes` (supported updater handles deps, backups, service discovery, bundled-skill sync)
 5. **Hermes hub skills** — `hermes skills check` (conservative default; `update` mode installs available updates)
 6. **Python/uv tools** — opt-in only (`UPDATE_PYTHON=true`)
 7. **npm global packages** — opt-in only (`UPDATE_NPM=true`)
+8. **Hindsight memory server** — opt-in only (`UPDATE_HINDSIGHT=true`, with pre-restart import check and post-restart health rollback)
 
 ### Installation
 
@@ -74,22 +75,24 @@ Config file: `/etc/controlled-system-update/auto-update.conf`
 Key settings:
 - `TG_BOT_TOKEN` / `TG_CHAT_ID` — Telegram notification target (required for notifications)
 - `UPDATE_DOCKER` / `UPDATE_HERMES` / `UPDATE_SNAP` — toggle each phase (default: true)
-- `UPDATE_NPM` / `UPDATE_PYTHON` — opt-in phases (default: false — not OS maintenance)
+- `UPDATE_NPM` / `UPDATE_PYTHON` / `UPDATE_HINDSIGHT` — opt-in phases (default: false — not OS maintenance)
 - `PKG_HOLDS` — space-separated packages to exclude from upgrades
-- `REBOOT_DELAY` — minutes to wait before compulsory reboot (default: 5, cancel with `shutdown -c`)
+- `REBOOT_MODE` — `always` (default, compulsory), `required` (only when `/run/reboot-required`), or `never`
+- `REBOOT_DELAY` — minutes to wait before reboot (default: 5, cancel with `shutdown -c`)
 - `DIST_UPGRADE` — run `apt-get dist-upgrade` (default: false — can remove packages)
 - `AUTO_REMOVE` — run `apt-get autoremove` (default: false — opt-in)
 - `LOG_RETENTION_DAYS` — delete log files older than N days (default: 30, 0 = disable)
-- `HERMES_HOME` / `HERMES_USER_HOME` / `HERMES_USER` / `HERMES_CLI` — auto-detected at runtime (CLI on PATH/common locations; user home from the running gateway process owner; user from the home's owner); set only for non-standard installations (e.g. Hermes installed under `/home/ubuntu` where detection fails)
-- Privilege drop: when the service runs as root but Hermes is owned by a regular user (e.g. `/home/ubuntu`), all hermes commands run as that user via `runuser` — avoids git's "dubious ownership" error without weakening `safe.directory`
+- `HERMES_HOME` / `HERMES_USER_HOME` / `HERMES_USER` / `HERMES_CLI` — auto-detected at runtime (CLI on PATH/common locations; user home from the running gateway process owner, systemd unit `User=`, then CLI owner; user from the home's owner); set only for non-standard installations
+- Privilege drop: when the service runs as root but Hermes is owned by a regular user (e.g. `/home/ubuntu`), all hermes commands run as that user via `runuser` with `HOME`, `HERMES_HOME`, user-local `PATH`, and `XDG_RUNTIME_DIR`/`DBUS_SESSION_BUS_ADDRESS` propagated
 - `HERMES_UPDATE_TIMEOUT` — timeout for `hermes update` in seconds (default: 1800)
-- `HERMES_UPDATE_FAIL_THRESHOLD` — consecutive `hermes update` failures before the script runs git fsck/gc on the install repo and flags it in the notification (default: 3, 0 = never)
+- `HERMES_UPDATE_FAIL_THRESHOLD` — consecutive `hermes update` failures before the script runs git fsck/gc on the install repo and retries once (default: 3, 0 = never)
 - `HERMES_STATE_DIR` — persistent state dir for cross-run counters (default: /var/lib/controlled-system-update)
 - `HERMES_GATEWAY_RESTART_TIMEOUT` — timeout for `hermes gateway restart` (default: 600). Not the skills timeout: the gateway drains in-flight turns first.
 - `HERMES_SKILLS_MODE` — external skill update mode: `off`, `check` (default), `update`
 - `HERMES_SKILLS_AUDIT` — re-run security checks after check/update (default: true)
 - `HERMES_SKILLS_SCOPE` — include all Hermes-managed sources: GitHub, URL, tap, hub, community (default: all)
 - `HERMES_SKILLS_TIMEOUT` — timeout for skill operations in seconds (default: 600)
+- `APT_TIMEOUT` / `DOCKER_TIMEOUT` / `SNAP_TIMEOUT` / `NPM_TIMEOUT` / `PYTHON_TIMEOUT` — per-phase command timeouts (defaults: 1800 / 900 / 600 / 600 / 600 seconds)
 - `NOTIFY_LEVEL` — Telegram volume: `error`, `warning` (default), `always`
 - `NOTIFY_IMMEDIATE` — send a Telegram alert immediately when a high/critical error occurs during the run, instead of only at end-of-run summary (default: true)
 - `INCLUDE_PHASED_UPDATES` — take Ubuntu phased updates immediately (default: false)

@@ -1,6 +1,6 @@
 # Controlled System Update — Specification
 
-**Version:** 3.0.1
+**Version:** 4.2.0
 **Status:** Stable
 **License:** MIT
 **Repository:** https://github.com/Green-Needle-Tech/controlled-system-update
@@ -13,7 +13,7 @@ changing its behaviour.
 
 Where this document and the code disagree, the code is authoritative and the
 document is a bug. Every value quoted here was read from
-`scripts/auto-update.sh` at version 3.0.1.
+`scripts/auto-update.sh` at version 4.2.0.
 
 ---
 
@@ -498,7 +498,8 @@ built-in values from `scripts/auto-update.sh` v4.0.0.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `REBOOT_DELAY` | `5` | Minutes before compulsory reboot; cancel with `shutdown -c` |
+| `REBOOT_MODE` | `always` | `always` (compulsory) \| `required` (marker present) \| `never` |
+| `REBOOT_DELAY` | `5` | Minutes before reboot; cancel with `shutdown -c` |
 
 ### Hermes
 
@@ -509,11 +510,28 @@ built-in values from `scripts/auto-update.sh` v4.0.0.
 | `HERMES_USER_HOME` | *auto* | Home of the Hermes-owning user |
 | `HERMES_USER` | *auto* | User to drop privileges to |
 | `HERMES_UPDATE_TIMEOUT` | `1800` | Timeout for `hermes update` |
+| `HERMES_UPDATE_FAIL_THRESHOLD` | `3` | Consecutive failures before git fsck/gc repair + retry (`0` disables) |
+| `HERMES_STATE_DIR` | `/var/lib/controlled-system-update` | Persistent state dir for cross-run counters |
 | `HERMES_GATEWAY_RESTART_TIMEOUT` | `600` | Timeout for `hermes gateway restart` — **not** the skills timeout; the gateway drains in-flight turns first |
 | `HERMES_SKILLS_MODE` | `check` | `off` \| `check` \| `update` |
 | `HERMES_SKILLS_AUDIT` | `true` | Run `hermes skills audit` |
 | `HERMES_SKILLS_SCOPE` | `all` | Documents source-selection policy |
 | `HERMES_SKILLS_TIMEOUT` | `600` | Timeout for skill operations |
+
+### Hindsight (opt-in) and Phase Timeouts
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `UPDATE_HINDSIGHT` | `false` | Update Hindsight packages in Hermes venv (with rollback) |
+| `HINDSIGHT_VENV_PY` | `/usr/local/lib/hermes-agent/venv/bin/python` | Venv Python for Hindsight |
+| `HINDSIGHT_SERVICE` | `hindsight-api` | Systemd service name for Hindsight |
+| `HINDSIGHT_URL` | `http://localhost:8888` | Health/version endpoint URL |
+| `HINDSIGHT_STARTUP_TIMEOUT` | `90` | Seconds to wait for `/version` after restart |
+| `APT_TIMEOUT` | `1800` | Timeout for each `apt-get` / `dpkg` step |
+| `DOCKER_TIMEOUT` | `900` | Timeout for each `docker pull` / `compose` step |
+| `SNAP_TIMEOUT` | `600` | Timeout for `snap refresh` |
+| `NPM_TIMEOUT` | `600` | Timeout for `npm update -g` |
+| `PYTHON_TIMEOUT` | `600` | Timeout for `uv tool upgrade` / `pip install` |
 
 ### Diagnostic
 
@@ -534,8 +552,8 @@ built-in values from `scripts/auto-update.sh` v4.0.0.
 
 ## 10. systemd units
 
-**Service** — `Type=oneshot`, `MemoryMax=1G`, `CPUWeight=50`, `Nice=10`,
-`IOSchedulingClass=best-effort`, `UMask=0077`, `TimeoutStartSec=5400`,
+**Service** — `Type=oneshot`, `MemoryHigh=70%`, `MemoryMax=85%`, `CPUWeight=50`,
+`Nice=10`, `IOSchedulingClass=best-effort`, `UMask=0077`, `TimeoutStartSec=5400`,
 `ConditionACPower=true`, after `network-online.target` and `docker.service`.
 
 `TimeoutStartSec` is 5400s because a full run includes `hermes update`, which
@@ -554,8 +572,8 @@ Changes must satisfy all of the following before merge:
 
 1. `bash -n` on every shell file.
 2. `shellcheck --severity=warning` clean.
-3. `tests/gateway-guard-test.sh` passing — **mandatory for any change touching
-   gateway handling.**
+3. `tests/gateway-guard-test.sh` and `tests/unit-test.sh` passing — **mandatory
+   for any change touching gateway handling or core helpers.**
 4. `e2e-test.sh` with zero failures.
 5. CI green on `ubuntu-24.04`, `ubuntu-24.04-arm` and `ubuntu-latest`.
 6. `CHANGELOG.md` updated; version bumped in `SKILL.md` frontmatter, which is

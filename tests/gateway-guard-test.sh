@@ -54,6 +54,74 @@ else
     FAILURES+=$'\n  - gateway restart timeout budget'
 fi
 
+# System gateway detection must succeed even when hermes-gateway.service is DOWN
+# (systemctl is-active fails, but systemctl cat succeeds).
+(
+    systemctl() {
+        case "${1:-}" in
+            is-active) return 3 ;;
+            cat) [[ "${2:-}" == "hermes-gateway.service" ]] && return 0 || return 1 ;;
+            *) return 1 ;;
+        esac
+    }
+    if hermes_is_system_gateway; then
+        echo "PASS  hermes_is_system_gateway detects a DOWN system unit"
+        exit 0
+    fi
+    echo "FAIL  hermes_is_system_gateway missed a DOWN system unit"
+    exit 1
+)
+if (( $? == 0 )); then PASS=$((PASS + 1)); else FAIL=$((FAIL + 1)); FAILURES+=$'\n  - system gateway down detection'; fi
+
+# When system gateway is DOWN and we are non-root without passwordless sudo,
+# restart_hermes_gateway must NOT fall through to the user-gateway runuser branch.
+(
+    unset HERMES_AGENT AI_AGENT HERMES_UI_SESSION_ID
+    mock_cli="$(mktemp)"
+    printf '#!/usr/bin/env bash\necho USER_BRANCH_CALLED\nexit 0\n' > "$mock_cli"
+    chmod +x "$mock_cli"
+    export HERMES_CLI="$mock_cli"
+    export LOG_FILE
+    LOG_FILE="$(mktemp)"
+    hermes_is_system_gateway() { return 0; }
+    sudo() { return 1; }
+    hermes_privileged_cmd() { echo "WRONG_PRIVILEGE_DROP" >&2; return 99; }
+    out="$(restart_hermes_gateway 2>&1)"
+    rc=$?
+    rm -f "$mock_cli" "$LOG_FILE"
+    if [[ $EUID -ne 0 ]]; then
+        if (( rc != 0 )) && ! grep -q "WRONG_PRIVILEGE_DROP" <<<"$out"; then
+            echo "PASS  DOWN system gateway does not fall through to user privilege drop"
+            exit 0
+        fi
+        echo "FAIL  DOWN system gateway fell through or succeeded unexpectedly (rc=$rc, out=$out)"
+        exit 1
+    else
+        echo "PASS  DOWN system gateway handled as root (EUID=0)"
+        exit 0
+    fi
+)
+if (( $? == 0 )); then PASS=$((PASS + 1)); else FAIL=$((FAIL + 1)); FAILURES+=$'\n  - system gateway privilege routing'; fi
+
+# hermes_env_args must include user-local bin directory on PATH when present.
+(
+    tmp_home="$(mktemp -d)"
+    mkdir -p "${tmp_home}/.local/bin"
+    export HERMES_USER_HOME="$tmp_home"
+    export HERMES_HOME="${tmp_home}/.hermes"
+    env_out="$(hermes_env_args)"
+    rm -rf "$tmp_home"
+    if grep -q "^PATH=${tmp_home}/.local/bin:" <<<"$env_out" \
+        && grep -q "^HOME=${tmp_home}$" <<<"$env_out" \
+        && grep -q "^HERMES_HOME=${tmp_home}/.hermes$" <<<"$env_out"; then
+        echo "PASS  hermes_env_args exports HOME, HERMES_HOME, and ~/.local/bin in PATH"
+        exit 0
+    fi
+    echo "FAIL  hermes_env_args missing expected env vars: $env_out"
+    exit 1
+)
+if (( $? == 0 )); then PASS=$((PASS + 1)); else FAIL=$((FAIL + 1)); FAILURES+=$'\n  - hermes_env_args PATH'; fi
+
 echo ""
 echo "=========================================="
 echo "Passed: $PASS   Failed: $FAIL"

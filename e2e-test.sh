@@ -202,7 +202,7 @@ else
 fi
 
 # Check next scheduled run
-next_run=$(systemctl list-timers controlled-system-update --no-pager 2>/dev/null | grep controlled-system-update | awk '{print $1, $2, $3}')
+next_run=$(systemctl list-timers controlled-system-update --no-pager 2>/dev/null | grep controlled-system-update | awk '{print $1, $2, $3}' || true)
 if [[ -n "$next_run" ]]; then
     pass "Next scheduled run: $next_run"
 else
@@ -281,18 +281,17 @@ fi
 echo ""
 echo "--- 7. Lock File Mechanism ---"
 
-LOCK_FILE="${LOCK_FILE:-/var/lock/controlled-system-update.lock}"
+# Use an isolated temporary lock file so we never touch a live production lock.
+TEST_LOCK_FILE="$(mktemp /tmp/csu-test-lock.XXXXXX)"
 
-# Clean any existing lock
-rm -f "$LOCK_FILE" 2>/dev/null || true
-
-# Acquire a real flock on the lock file, then try to run the script
+# Acquire a real flock on the temp lock file, then try to run the script
 # The script should detect the held lock and exit 1
-exec {test_lock_fd}>"$LOCK_FILE"
+exec {test_lock_fd}>>"$TEST_LOCK_FILE"
 flock -n "$test_lock_fd"
 
 set +e
 CSU_CONFIG="$TEST_CONFIG" \
+    LOCK_FILE="$TEST_LOCK_FILE" \
     timeout 5 "$SCRIPT_PATH" \
     >/tmp/csu-lock-test.log 2>&1
 lock_test_exit=$?
@@ -300,6 +299,7 @@ set -e
 
 flock -u "$test_lock_fd"
 exec {test_lock_fd}>&-
+rm -f "$TEST_LOCK_FILE" 2>/dev/null || true
 
 if [[ "$lock_test_exit" -ne 0 ]] && \
     grep -q "already running" /tmp/csu-lock-test.log 2>/dev/null; then
@@ -307,9 +307,6 @@ if [[ "$lock_test_exit" -ne 0 ]] && \
 else
     fail "Concurrent execution was not rejected (exit=$lock_test_exit)"
 fi
-
-# Clean up
-rm -f "$LOCK_FILE" 2>/dev/null || true
 
 # ─── 8. Actual Update Run (gated) ────────────────────────────────────────────
 
@@ -351,7 +348,7 @@ else
 
     # Check the log contains expected phase markers
     if [[ -n "$latest_log" ]]; then
-        for phase in "OS Package Update" "Docker Image Update" "Hermes Agent Update" "Hermes Skills Update" "Post-Update Health Checks"; do
+        for phase in "OS Package Update" "Docker Image Update" "Hermes Agent Update" "Hermes External Skills Update" "Post-Update Health Checks"; do
             if grep -q "$phase" "$latest_log" 2>/dev/null; then
                 pass "Log contains phase: $phase"
             else
@@ -377,7 +374,9 @@ echo "--- 9. Post-Run Health Verification ---"
 
 # Hermes gateway should be running (if Hermes is installed)
 if [[ -x /usr/local/bin/hermes ]]; then
-    if pgrep -f 'hermes.*gateway run' >/dev/null 2>&1; then
+    if pgrep -f 'hermes_cli\.main[[:space:]]+gateway[[:space:]]+run' >/dev/null 2>&1 \
+        || pgrep -f 'venv/bin/python.*gateway[[:space:]]+run' >/dev/null 2>&1 \
+        || systemctl is-active --quiet hermes-gateway.service 2>/dev/null; then
         pass "Hermes gateway is running"
     else
         fail "Hermes gateway is not running"
@@ -403,7 +402,7 @@ else
 fi
 
 # Disk space should be reasonable
-disk_pct=$(df -h / | awk 'NR==2 {print $5}' | tr -d '%')
+disk_pct=$(LC_ALL=C df -P / | awk 'NR==2 {print $5}' | tr -d '%')
 if (( disk_pct < 90 )); then
     pass "Disk usage: ${disk_pct}%"
 else
@@ -420,17 +419,20 @@ if [[ -z "${TG_BOT_TOKEN:-}" || -z "${TG_CHAT_ID:-}" ]]; then
 else
     # Send a simulated failure message to verify the notification format works
     fail_msg="<b>[$(hostname -s)] E2E TEST: Simulated Failure</b>"
-    fail_msg+="\nTime: $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
-    fail_msg+="\n<b>[OS]</b> Simulated apt-get upgrade failure (E2E test)"
-    fail_msg+="\n<b>[Docker]</b> Simulated image pull failure (E2E test)"
-    fail_msg+="\n\nLog: /var/log/controlled-system-update/e2e-test.log"
+    fail_msg+=$'\n'"Time: $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+    fail_msg+=$'\n'"<b>[OS]</b> Simulated apt-get upgrade failure (E2E test)"
+    fail_msg+=$'\n'"<b>[Docker]</b> Simulated image pull failure (E2E test)"
+    fail_msg+=$'\n'$'\n'"Log: /var/log/controlled-system-update/e2e-test.log"
 
     fail_http=$(curl -s -o /tmp/tg_fail_response.json -w '%{http_code}' \
-        -X POST "https://api.telegram.org/bot${TG_BOT_TOKEN}/sendMessage" \
-        -d "chat_id=${TG_CHAT_ID}" \
+        --connect-timeout 10 --max-time 30 \
+        --config - \
+        -X POST \
+        --data-urlencode "chat_id=${TG_CHAT_ID}" \
         --data-urlencode "text=${fail_msg}" \
         --data-urlencode "parse_mode=HTML" \
         --data-urlencode "disable_web_page_preview=true" \
+        <<< "url = \"https://api.telegram.org/bot${TG_BOT_TOKEN}/sendMessage\"" \
         2>/dev/null || echo "000")
 
     if [[ "$fail_http" == "200" ]]; then
@@ -638,6 +640,18 @@ if [[ -f "$REPO/tests/gateway-guard-test.sh" ]]; then
     fi
 else
     fail "Gateway guard unit test suite missing"
+fi
+
+# Core unit tests exist and pass
+if [[ -f "$REPO/tests/unit-test.sh" ]]; then
+    pass "Core unit test suite present"
+    if bash "$REPO/tests/unit-test.sh" >/tmp/csu-unit-test.out 2>&1; then
+        pass "Core unit tests pass ($(grep -c '^PASS' /tmp/csu-unit-test.out) assertions)"
+    else
+        fail "Core unit tests FAILED (see /tmp/csu-unit-test.out)"
+    fi
+else
+    fail "Core unit test suite missing"
 fi
 
 # ─── Summary ─────────────────────────────────────────────────────────────────

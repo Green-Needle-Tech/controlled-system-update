@@ -3,6 +3,95 @@
 All notable changes to this project are documented in this file.
 Format based on [Keep a Changelog](https://keepachangelog.com/), dates in UTC.
 
+## [4.2.0] - 2026-11-27
+
+Unattended VPS reliability and optimization release. Fixes multiple bugs that
+could cause silent alert drops, false-positive nightly warnings, OOM kills, or
+failed Hermes/Docker/apt/npm updates during unattended operation.
+
+### Fixed
+- **DOWN system gateway was misclassified as a user gateway.**
+  `restart_hermes_gateway()` checked `systemctl is-active hermes-gateway.service`,
+  which returns inactive when the gateway crashed — causing recovery to fall
+  through to `runuser` and fail with "System gateway restart requires root".
+  `hermes_is_system_gateway()` now checks unit installation (`systemctl cat` /
+  unit files) regardless of runtime state, and falls back to `systemctl restart
+  hermes-gateway.service` if `hermes gateway restart` fails.
+- **Systemd `--user` bus and user-local `PATH` missing under root systemd units.**
+  `hermes_env_args()` now exports `~/.local/bin` (plus node/bun/volta/cargo bins
+  if present) in `PATH`, and `XDG_RUNTIME_DIR` + `DBUS_SESSION_BUS_ADDRESS` when
+  `/run/user/<uid>` exists, so `hermes update`, `hermes gateway restart`, and
+  `gateway_is_running()` work reliably for non-root Hermes installs.
+- **Symlink-dereferencing `chown` in `repair_hermes_install_ownership()`.**
+  Now uses `chown -h` so root-owned venv symlinks (such as `venv/bin/python3 ->
+  /usr/bin/python3`) never change ownership of system binaries.
+- **`needrestart -b` parsing bug (`$3` instead of `$2`).** `needrestart -b`
+  prints two fields (`NEEDRESTART-SVC: <unit>`), so `$3` was always empty and
+  `needrestart -r a` never actually ran. Also exports `NEEDRESTART_SUSPEND=1`
+  during `apt-get` so dpkg hooks do not run `needrestart` twice.
+- **`DIAGNOSTIC_ENABLED` was ignored in `main()`.** Now skips
+  `run_full_diagnostic` when `DIAGNOSTIC_ENABLED != "true"`.
+- **Telegram notifications: literal `\n`, unescaped HTML, missing timeouts, and
+  token on cmdline.** Switched to real newlines (`$'\n'`), added Bash-5.2-safe
+  `html_escape()`, added `--connect-timeout 10 --max-time 30`, passed the URL
+  via `curl --config -` so `TG_BOT_TOKEN` stays out of `/proc/cmdline`, truncated
+  by character count (UTF-8 safe), and added automatic plain-text fallback on
+  HTTP 400.
+- **Reboot scheduling ordering bugs.** `schedule_compulsory_reboot()` now runs
+  `shutdown -r` before sending the reboot notification (never falsely claiming
+  reboot was scheduled on failure) and executes before `has_errors` is evaluated
+  so scheduling failures properly fail the run.
+- **Lock acquisition & log flush races.** `acquire_lock()` now runs before
+  creating `$LOG_FILE` or repointing `last-run.log`, opens in append mode (`>>`)
+  so blocked instances never truncate an active lock file, and `flush_and_exit()`
+  waits for the `tee` process substitution before exiting.
+- **Docker Compose updates ignored `config_files` and recreated unchanged
+  containers.** Now passes explicit `-f` flags from Compose labels, drops
+  `--force-recreate` so only changed containers recreate, and passes
+  `--ignore-buildable` with fallback.
+- **`npm outdated -g --format=json` was invalid.** Fixed to `--json` (previous
+  flag never emitted JSON, causing `update_npm_packages` to always skip updates).
+- **`uv tool upgrade --all` replaces brittle `uv tool list --format json`.**
+- **False-positive nightly diagnostic alerts & duplicate critical alerts.**
+  Added `-q` to `journalctl` (suppresses `-- No entries --`), switched `df` to
+  POSIX `LC_ALL=C df -P /` (safe on long LVM device paths), added HTTPS fallback
+  when cloud VPS hypervisors block ICMP to the default gateway, ignored clean
+  `Exited (0)` containers while detecting `status=restarting` crash loops,
+  improved `hermes doctor --fix` failure matching, and deduplicated alerts
+  between `run_health_checks()` and `run_full_diagnostic()`.
+- **Config security & precedence.** `validate_root_config_file()` now fails
+  closed, uses `stat -L` (follows symlinks), also validates
+  `SKILLS_INVENTORY_FILE`, and explicit environment variables now truly take
+  precedence over `auto-update.conf` (matching SPEC.md §3.2).
+- **Hindsight rollback on post-restart failure.** Now rolls back and restarts
+  the service if `/version` or `/health` fails after restart (not only on import
+  check failure), passes `HOME` of the venv owner, and accepts formatted JSON.
+
+### Changed
+- **Adaptive systemd memory limits.** Replaced hard `MemoryMax=1G` (which could
+  OOM-kill `hermes update`'s Node/Vite build, `uv`, `pip`, or `dpkg` mid-update)
+  with `MemoryHigh=70%` and `MemoryMax=85%`.
+- **Unattended apt resilience.** Added `-o DPkg::Lock::Timeout=180` (waits for
+  `apt-daily` / `unattended-upgrades`), Acquire retries/timeouts, automatic
+  `dpkg --configure -a` recovery for interrupted states, per-phase command
+  timeouts (`APT_TIMEOUT`, `DOCKER_TIMEOUT`, `SNAP_TIMEOUT`, `NPM_TIMEOUT`,
+  `PYTHON_TIMEOUT`), and concise error excerpts in Telegram alerts.
+- **Immediate same-run retry after Hermes git repair.** When consecutive failures
+  trigger `git fsck/gc`, the script now retries `hermes update --yes` once in
+  the same run instead of waiting another 24 hours.
+- **Optional `REBOOT_MODE`** (`always` default | `required` | `never`) for
+  dry-run testing or reboot-when-required setups while preserving compulsory
+  reboot as the default.
+- **`install.sh`** now honors `INSTALL_PREFIX` in the systemd service unit,
+  creates `/var/lib/controlled-system-update` (`750`), and restarts the timer on
+  reinstall so schedule changes take effect immediately.
+
+### Added
+- `tests/unit-test.sh` (15 assertions) and expanded `tests/gateway-guard-test.sh`
+  (5 assertions), wired into CI and `e2e-test.sh`.
+- Documented `REBOOT_MODE`, `UPDATE_HINDSIGHT`, `HERMES_UPDATE_FAIL_THRESHOLD`,
+  `HERMES_STATE_DIR`, and per-phase timeout keys in `config/auto-update.conf`.
+
 ## [4.1.0] - 2026-09-27
 
 ### Fixed

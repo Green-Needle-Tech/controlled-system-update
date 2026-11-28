@@ -10,10 +10,12 @@ your attention.
 - **[SKILL.md](SKILL.md)** — Hermes agent skill + manual SRE procedure
 - **[CHANGELOG.md](CHANGELOG.md)** — version history
 
-**Latest — v4.0.0.** LLM auto-remediation has been **removed** in favour of a
-**compulsory server reboot** after every update run — a clean restart is a
-simpler, more reliable recovery than asking a model to patch a broken host.
-The comprehensive post-update diagnostic is retained for reporting. Adds
+**Latest — v4.2.0.** Unattended VPS reliability & optimization release: fixes
+DOWN system-gateway recovery, non-root systemd user-bus/PATH propagation,
+symlink-safe ownership repair (`chown -h`), `needrestart -b` parsing, Telegram
+HTML/newline formatting, Docker Compose recreation (only changed containers),
+`DPkg::Lock::Timeout` + per-phase timeouts, diagnostic false-positive fixes,
+and adaptive systemd memory limits (`MemoryHigh=70%`, `MemoryMax=85%`). Adds
 **Ubuntu 26.04 LTS (Resolute Raccoon)** and **arm64** support.
 
 ## Supported Platforms
@@ -254,28 +256,27 @@ receive only the end-of-run summary.
 - **Config preservation** — dpkg options preserve existing config files (no `--force-confmiss`)
 - **Config security** — secrets are not exported to child processes; ownership and permissions validated before sourcing
 - **Low priority** — Nice=10, CPUWeight=50, IO best-effort — won't starve production
-- **Memory limit** — 1G cap on systemd service
+- **Memory limit** — adaptive `MemoryHigh=70%` / `MemoryMax=85%` on systemd service (prevents OOM-killing `dpkg`, `uv`, or Hermes web UI builds mid-update)
 - **UMask=0077** — restricts file creation permissions on the systemd service (note: `Umask=` is *not* a systemd directive and is silently ignored; CI rejects the typo)
-- **Compulsory reboot** — a clean restart after every run; no LLM-based auto-remediation
-- **Precise gateway detection** — matches the real interpreter invocation and systemd unit state, not any process whose command line merely mentions "hermes gateway run"
-- **Partial-update recovery** — a `hermes update` that pulls successfully but fails its own gateway relaunch is recovered with a bounded `hermes gateway restart` rather than failing the run
+- **Compulsory reboot** — a clean restart after every run (`REBOOT_MODE=always`, configurable to `required` or `never`); scheduled after all update and verification phases; cancel with `shutdown -c`
+- **Precise gateway detection** — matches the real interpreter invocation and systemd system/user unit state, not any process whose command line merely mentions "hermes gateway run"
+- **Partial-update recovery** — a `hermes update` that pulls successfully but fails its own gateway relaunch is recovered with a bounded `hermes gateway restart` (with system-unit fallback to `systemctl restart`) rather than failing the run
 - **Deadlock guard** — the gateway restart drains in-flight agent turns, so it is skipped (with a warning) when the tool runs inside a Hermes agent session; the systemd timer path is unaffected
-- **Compulsory reboot** — scheduled after all update and verification phases; cancel with `shutdown -c`
 - **needrestart** — automatically restarts services after library upgrades (if installed)
 - **Log rotation** — auto-deletes log files older than 30 days (configurable)
 - **last-run.log** — symlink to most recent run's log file
-- **Health checks** — systemd failed units, Docker status, Hermes gateway, disk/memory/load
-- **Hermes-safe** — uses supported `hermes update --yes` (not custom git/uv logic)
+- **Health checks** — systemd failed units, Docker status (non-zero exited/dead/restarting), Hermes gateway, disk/memory/load
+- **Hermes-safe** — uses supported `hermes update --yes` (not custom git/uv logic) with symlink-safe ownership self-heal and consecutive-failure git repair + retry
 - **External-skill-safe** — `hermes skills check` by default; never uses `--force` (locally modified skills preserved); covers all provenance-tracked GitHub, URL, tap, and hub-installed skills
-- **Docker-safe** — groups containers by Compose project, uses Compose labels, official Docker Hub images not misclassified as local
+- **Docker-safe** — groups containers by Compose project, uses Compose labels (`-f`), only recreates containers whose image changed, official Docker Hub images not misclassified as local
 - **No catch-up** — `Persistent=false` on timer, missed runs don't pile up
-- **CI** — ShellCheck linting, gateway guard unit tests, a syntax matrix across `ubuntu-24.04` / `ubuntu-24.04-arm` / `ubuntu-latest`, and systemd unit-file validation on every push
+- **CI** — ShellCheck linting, gateway guard + core unit tests, a syntax matrix across `ubuntu-24.04` / `ubuntu-24.04-arm` / `ubuntu-latest`, and systemd unit-file validation on every push
 
 ## File Structure
 
 ```
 controlled-system-update/
-├── .github/workflows/lint.yml         # ShellCheck + gateway guard + arch matrix + unit checks
+├── .github/workflows/lint.yml         # ShellCheck + unit tests + arch matrix + unit checks
 ├── CHANGELOG.md                       # Version history
 ├── SPEC.md                            # Specification: guarantees, safety model, incidents
 ├── SKILL.md                           # Full SRE procedure + auto-mode docs
@@ -284,11 +285,13 @@ controlled-system-update/
 ├── install.sh                         # One-command installer (preserves config)
 ├── e2e-test.sh                        # End-to-end test suite (non-destructive by default)
 ├── tests/
-│   └── gateway-guard-test.sh          # Unit tests for the gateway restart deadlock guard
+│   ├── gateway-guard-test.sh          # Unit tests for gateway restart guard & privilege routing
+│   └── unit-test.sh                   # Unit tests for core helpers, escaping, reboot & lock safety
 ├── scripts/
 │   └── auto-update.sh                 # Main automatic update script
 ├── config/
-│   └── auto-update.conf               # Configuration template
+│   ├── auto-update.conf               # Configuration template
+│   └── hermes-skills.conf             # Optional required-skill inventory template
 └── systemd/
     ├── controlled-system-update.service  # systemd service unit
     └── controlled-system-update.timer    # systemd daily timer

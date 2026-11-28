@@ -15,27 +15,70 @@ set -uo pipefail
 
 CONFIG_FILE="${CSU_CONFIG:-/etc/controlled-system-update/auto-update.conf}"
 
+# Validate that a root-sourced config/inventory file is owned by uid 0 and not
+# writable by group or others. Uses `stat -L` so symlinks are checked against
+# their target, and fails CLOSED if stat cannot inspect the file.
+validate_root_config_file() {
+    local file="$1"
+    local file_uid file_mode
+
+    if ! file_uid="$(stat -L -c '%u' "$file" 2>/dev/null)" || [[ ! "$file_uid" =~ ^[0-9]+$ ]]; then
+        printf 'ERROR: Cannot inspect ownership of %s\n' "$file" >&2
+        return 1
+    fi
+    if ! file_mode="$(stat -L -c '%a' "$file" 2>/dev/null)" || [[ ! "$file_mode" =~ ^[0-7]+$ ]]; then
+        printf 'ERROR: Cannot inspect permissions of %s\n' "$file" >&2
+        return 1
+    fi
+
+    if [[ "$file_uid" != "0" ]]; then
+        printf 'ERROR: %s must be owned by root\n' "$file" >&2
+        return 1
+    fi
+
+    if (( 8#$file_mode & 8#022 )); then
+        printf 'ERROR: %s must not be writable by group or others\n' "$file" >&2
+        return 1
+    fi
+
+    return 0
+}
+
+# Preserve explicit environment overrides so precedence matches SPEC.md §3.2:
+#   environment > config file > built-in default
+_CSU_CONFIG_KEYS=(
+    TG_BOT_TOKEN TG_CHAT_ID HOSTNAME_LABEL NOTIFY_LEVEL NOTIFY_IMMEDIATE
+    UPDATE_DOCKER UPDATE_HERMES UPDATE_SNAP UPDATE_NPM UPDATE_PYTHON UPDATE_HINDSIGHT
+    INCLUDE_PHASED_UPDATES PKG_HOLDS REBOOT_MODE REBOOT_DELAY
+    DIST_UPGRADE AUTO_REMOVE LOG_RETENTION_DAYS
+    HERMES_CLI HERMES_USER_HOME HERMES_HOME HERMES_USER
+    HERMES_UPDATE_TIMEOUT HERMES_UPDATE_FAIL_THRESHOLD HERMES_STATE_DIR
+    HERMES_GATEWAY_RESTART_TIMEOUT HERMES_SKILLS_MODE HERMES_SKILLS_AUDIT
+    HERMES_SKILLS_SCOPE HERMES_SKILLS_TIMEOUT
+    HINDSIGHT_VENV_PY HINDSIGHT_SERVICE HINDSIGHT_URL HINDSIGHT_STARTUP_TIMEOUT
+    APT_TIMEOUT DOCKER_TIMEOUT SNAP_TIMEOUT NPM_TIMEOUT PYTHON_TIMEOUT
+    DIAGNOSTIC_ENABLED LOG_DIR LOG_FILE LOCK_FILE SKILLS_INVENTORY_FILE
+)
+declare -A _CSU_ENV_OVERRIDES=()
+for _csu_key in "${_CSU_CONFIG_KEYS[@]}"; do
+    if [[ -v "$_csu_key" ]]; then
+        _CSU_ENV_OVERRIDES["$_csu_key"]="${!_csu_key}"
+    fi
+done
+
 # Load config if it exists — source directly (no set -a; secrets should not
 # be exported to every child process like apt, docker, git, npm, etc.)
 if [[ -f "$CONFIG_FILE" ]]; then
-    # Validate ownership and permissions before sourcing
-    config_uid="$(stat -c '%u' "$CONFIG_FILE" 2>/dev/null || echo '0')"
-    config_mode="$(stat -c '%a' "$CONFIG_FILE" 2>/dev/null || echo '600')"
-
-    if [[ "$config_uid" != "0" ]]; then
-        printf 'ERROR: %s must be owned by root\n' "$CONFIG_FILE" >&2
-        exit 1
-    fi
-
-    if [[ -n "$config_mode" ]] && (( 8#$config_mode & 8#022 )); then
-        printf 'ERROR: %s must not be writable by group or others\n' \
-            "$CONFIG_FILE" >&2
-        exit 1
-    fi
-
+    validate_root_config_file "$CONFIG_FILE" || exit 1
     # shellcheck source=/dev/null
     source "$CONFIG_FILE"
 fi
+
+# Re-apply explicit environment overrides over config-file values
+for _csu_key in "${!_CSU_ENV_OVERRIDES[@]}"; do
+    printf -v "$_csu_key" '%s' "${_CSU_ENV_OVERRIDES[$_csu_key]}"
+done
+unset _csu_key _CSU_ENV_OVERRIDES _CSU_CONFIG_KEYS
 
 # Telegram settings (can be overridden in config or env)
 TG_BOT_TOKEN="${TG_BOT_TOKEN:-}"
@@ -50,6 +93,7 @@ HOSTNAME_LABEL="${HOSTNAME_LABEL:-$(hostname -s)}"
 # Detection order:
 #   HERMES_CLI:       config/env -> `hermes` on PATH -> common install locations
 #   HERMES_USER_HOME: config/env -> user owning the running gateway process
+#                     -> user configured on hermes-gateway.service
 #                     -> user owning the CLI binary -> /root
 #   HERMES_HOME:      config/env -> ${HERMES_USER_HOME}/.hermes
 #   HERMES_USER:      config/env -> owner of ${HERMES_USER_HOME} -> root
@@ -70,7 +114,10 @@ detect_hermes_cli() {
         /usr/bin/hermes \
         /opt/hermes/bin/hermes \
         /root/.local/bin/hermes \
-        /home/*/.local/bin/hermes; do
+        /home/*/.local/bin/hermes \
+        /usr/local/lib/hermes-agent/venv/bin/hermes \
+        /root/.hermes/hermes-agent/venv/bin/hermes \
+        /home/*/.hermes/hermes-agent/venv/bin/hermes; do
         if [[ -x "$candidate" ]]; then
             printf '%s\n' "$candidate"
             return 0
@@ -87,11 +134,19 @@ home_of_uid() {
     fi
 }
 
+# Resolve the home directory of a username via getent passwd
+home_of_user() {
+    local user="$1"
+    if [[ -n "$user" ]] && command -v getent &>/dev/null; then
+        getent passwd "$user" 2>/dev/null | cut -d: -f6
+    fi
+}
+
 detect_hermes_user_home() {
-    local cli="$1" uid home gw_pid
-    # Strongest signal: the user the gateway process actually runs as.
-    # Multiple processes may match (wrappers, log tails) — take the first
-    # match that resolves to a real user home.
+    local cli="$1" uid home gw_pid svc_user
+    # Strongest signal: the user the actual gateway interpreter process runs as.
+    # Match the interpreter invocation rather than loose `hermes.*gateway` so
+    # unrelated shells or log tails cannot skew user detection.
     while IFS= read -r gw_pid; do
         [[ -z "$gw_pid" ]] && continue
         uid="$(ps -o uid= -p "$gw_pid" 2>/dev/null | tr -d ' ' || true)"
@@ -100,9 +155,26 @@ detect_hermes_user_home() {
             printf '%s\n' "$home"
             return 0
         fi
-    done < <(pgrep -f 'hermes.*gateway' 2>/dev/null || true)
-    # Fall back to the user owning the CLI binary
-    uid="$(stat -c '%u' "$cli" 2>/dev/null || true)"
+    done < <(
+        pgrep -f 'hermes_cli\.main[[:space:]]+gateway[[:space:]]+run' 2>/dev/null || true
+        pgrep -f 'venv/bin/python.*gateway[[:space:]]+run' 2>/dev/null || true
+    )
+
+    # Next signal: User= configured on the system hermes-gateway.service unit
+    if command -v systemctl &>/dev/null && systemctl cat hermes-gateway.service &>/dev/null; then
+        svc_user="$(systemctl show -p User --value hermes-gateway.service 2>/dev/null || true)"
+        if [[ -n "$svc_user" ]]; then
+            home="$(home_of_user "$svc_user")"
+            if [[ -n "$home" ]]; then
+                printf '%s\n' "$home"
+                return 0
+            fi
+        fi
+    fi
+
+    # Fall back to the user owning the CLI binary (following symlinks to the
+    # real installation when /usr/local/bin/hermes points into a user venv)
+    uid="$(stat -L -c '%u' "$cli" 2>/dev/null || stat -c '%u' "$cli" 2>/dev/null || true)"
     home="$(home_of_uid "$uid")"
     if [[ -n "$home" ]]; then
         printf '%s\n' "$home"
@@ -144,6 +216,9 @@ if [[ -z "${HERMES_USER:-}" ]]; then
     fi
 fi
 
+HERMES_UID="$(id -u "$HERMES_USER" 2>/dev/null || printf '0')"
+[[ "$HERMES_UID" =~ ^[0-9]+$ ]] || HERMES_UID=0
+
 # runuser wrapper: run a command as $HERMES_USER when privilege drop is
 # needed. As root with a non-root HERMES_USER, uses runuser -u (no PAM
 # password prompt). Otherwise runs the command directly.
@@ -154,6 +229,41 @@ hermes_privileged_cmd() {
         "$@"
     fi
 }
+
+# Build env(1) key=value arguments for Hermes commands:
+# - HOME and HERMES_HOME
+# - PATH including user-local bins (~/.local/bin, ~/.hermes/node/bin) because
+#   systemd's default PATH omits them and `hermes update` invokes uv/node/npm
+# - XDG_RUNTIME_DIR and DBUS_SESSION_BUS_ADDRESS when the user's systemd
+#   session bus exists, so `systemctl --user` works from root-run systemd units
+hermes_env_args() {
+    local extra_path="" dir
+    for dir in \
+        "${HERMES_USER_HOME}/.local/bin" \
+        "${HERMES_HOME}/node/bin" \
+        "${HERMES_USER_HOME}/.volta/bin" \
+        "${HERMES_USER_HOME}/.bun/bin" \
+        "${HERMES_USER_HOME}/.cargo/bin"; do
+        if [[ -d "$dir" ]]; then
+            extra_path="${extra_path:+${extra_path}:}${dir}"
+        fi
+    done
+
+    local merged_path="${extra_path:+${extra_path}:}${PATH:-/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}"
+    printf '%s\n' \
+        "HOME=${HERMES_USER_HOME}" \
+        "HERMES_HOME=${HERMES_HOME}" \
+        "PATH=${merged_path}"
+
+    local runtime_dir="/run/user/${HERMES_UID}"
+    if [[ -d "$runtime_dir" ]]; then
+        printf '%s\n' "XDG_RUNTIME_DIR=${runtime_dir}"
+        if [[ -S "${runtime_dir}/bus" ]]; then
+            printf '%s\n' "DBUS_SESSION_BUS_ADDRESS=unix:path=${runtime_dir}/bus"
+        fi
+    fi
+}
+
 HERMES_UPDATE_TIMEOUT="${HERMES_UPDATE_TIMEOUT:-1800}"
 
 # Consecutive hermes-update failures before git-repair escalation (0 = never).
@@ -177,12 +287,21 @@ HERMES_SKILLS_TIMEOUT="${HERMES_SKILLS_TIMEOUT:-600}"
 # Populated from /etc/controlled-system-update/hermes-skills.conf if present
 HERMES_REQUIRED_GITHUB_SKILLS=()
 
-# Load optional skill inventory file if present
+# Load optional skill inventory file if present (validated identically to CONFIG_FILE)
 SKILLS_INVENTORY_FILE="${SKILLS_INVENTORY_FILE:-/etc/controlled-system-update/hermes-skills.conf}"
 if [[ -f "$SKILLS_INVENTORY_FILE" ]]; then
+    validate_root_config_file "$SKILLS_INVENTORY_FILE" || exit 1
     # shellcheck source=/dev/null
     source "$SKILLS_INVENTORY_FILE"
 fi
+
+# Per-phase command timeouts (seconds) — guarantees SPEC.md §4.1 #3 (no phase
+# can hang indefinitely on a stalled mirror, registry, or package lock).
+APT_TIMEOUT="${APT_TIMEOUT:-1800}"
+DOCKER_TIMEOUT="${DOCKER_TIMEOUT:-900}"
+SNAP_TIMEOUT="${SNAP_TIMEOUT:-600}"
+NPM_TIMEOUT="${NPM_TIMEOUT:-600}"
+PYTHON_TIMEOUT="${PYTHON_TIMEOUT:-600}"
 
 # Logging
 LOG_DIR="${LOG_DIR:-/var/log/controlled-system-update}"
@@ -192,7 +311,13 @@ LAST_LOG="${LOG_DIR}/last-run.log"
 # Package holds (space-separated list to exclude from upgrades)
 PKG_HOLDS="${PKG_HOLDS:-}"
 
-# Delay (in minutes) before compulsory reboot — gives time to cancel if needed
+# Reboot policy:
+#   always   — compulsory reboot after every run (default since v4.0.0)
+#   required — reboot only when /run/reboot-required is present
+#   never    — never schedule a reboot (useful for manual dry tests)
+REBOOT_MODE="${REBOOT_MODE:-always}"
+
+# Delay (in minutes) before reboot — gives time to cancel if needed
 # Use `shutdown -c` to cancel a scheduled reboot
 REBOOT_DELAY="${REBOOT_DELAY:-5}"
 
@@ -284,12 +409,19 @@ fi
 # takes phased updates uniformly, but forcing them is a policy choice.
 INCLUDE_PHASED_UPDATES="${INCLUDE_PHASED_UPDATES:-false}"
 
-# Common apt-get options for every invocation in this script.
+# Common apt-get options for every invocation in this script:
+# - preserve local conffiles non-interactively
+# - wait up to 180s if apt-daily / unattended-upgrades holds the dpkg lock
+# - bound slow/hung mirrors with retries + 30s per-request timeouts
 apt_opts() {
     printf '%s\n' \
         -o Dpkg::Options::=--force-confdef \
         -o Dpkg::Options::=--force-confold \
-        -o Dpkg::Use-Pty=0
+        -o Dpkg::Use-Pty=0 \
+        -o DPkg::Lock::Timeout=180 \
+        -o Acquire::Retries=3 \
+        -o Acquire::http::Timeout=30 \
+        -o Acquire::https::Timeout=30
     if [[ "$INCLUDE_PHASED_UPDATES" == "true" ]]; then
         printf '%s\n' -o APT::Get::Always-Include-Phased-Updates=true
     fi
@@ -319,24 +451,82 @@ log_info()  { log "INFO"  "$@"; }
 log_warn()  { log "WARN"  "$@"; }
 log_error() { log "ERROR" "$@"; }
 
-# Telegram notification (failure only)
+# Escape dynamic text for Telegram parse_mode=HTML so characters like `<`, `>`,
+# or `&` in command output never cause Telegram HTTP 400 errors that drop alerts.
+# Uses POSIX sed (rather than bash ${s//pat/&...}) because Bash 5.2+ enables
+# patsub_replacement by default, where unescaped `&` expands to the match.
+html_escape() {
+    printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'
+}
+
+# Return the current line count of $LOG_FILE (0 if not yet created).
+log_line_count() {
+    if [[ -r "${LOG_FILE:-}" ]]; then
+        wc -l < "$LOG_FILE" 2>/dev/null | tr -d ' '
+    else
+        printf '0'
+    fi
+}
+
+# Extract a short single-line excerpt of output appended to $LOG_FILE after line $1.
+log_excerpt_since() {
+    local start_line="${1:-0}" max_lines="${2:-3}"
+    [[ -r "${LOG_FILE:-}" ]] || return 0
+    tail -n "+$((start_line + 1))" "$LOG_FILE" 2>/dev/null \
+        | grep -v '^[[:space:]]*$' \
+        | tail -n "$max_lines" \
+        | tr '\n' ' ' \
+        | cut -c 1-240 || true
+}
+
+# Telegram notification (failure/warning, or summary when NOTIFY_LEVEL=always).
+# - Passes bot token via stdin curl config so it never appears in /proc/cmdline.
+# - Bounds network calls with connect/max timeouts so flaky networks never stall.
+# - Truncates cleanly by character count (safe for UTF-8 emojis).
+# - Falls back to plain text if Telegram rejects HTML (HTTP 400), so alerts
+#   are never silently dropped.
 notify_telegram() {
     local message="$1"
     if [[ -z "$TG_BOT_TOKEN" || -z "$TG_CHAT_ID" ]]; then
         log_warn "Telegram notification skipped: TG_BOT_TOKEN or TG_CHAT_ID not set"
         return 0
     fi
-    # Truncate to 4096 chars (Telegram limit)
-    local truncated
-    truncated="$(echo "$message" | head -c 4000)"
+
+    # Truncate safely by characters (Telegram hard limit is 4096 chars).
+    local payload="$message"
+    if (( ${#payload} > 3950 )); then
+        payload="${payload:0:3900}"$'\n... [truncated — see log file]'
+    fi
+
     local response
     response="$(curl -s -o /dev/null -w '%{http_code}' \
-        -X POST "https://api.telegram.org/bot${TG_BOT_TOKEN}/sendMessage" \
-        -d "chat_id=${TG_CHAT_ID}" \
-        --data-urlencode "text=${truncated}" \
+        --connect-timeout 10 \
+        --max-time 30 \
+        --config - \
+        -X POST \
+        --data-urlencode "chat_id=${TG_CHAT_ID}" \
+        --data-urlencode "text=${payload}" \
         --data-urlencode "parse_mode=HTML" \
         --data-urlencode "disable_web_page_preview=true" \
+        <<< "url = \"https://api.telegram.org/bot${TG_BOT_TOKEN}/sendMessage\"" \
         2>/dev/null || echo "000")"
+
+    # If HTML parsing fails (e.g. truncation cut across a tag), retry as plain text.
+    if [[ "$response" == "400" ]]; then
+        local plain
+        plain="$(printf '%s' "$payload" | sed -E 's/<[^>]*>//g')"
+        response="$(curl -s -o /dev/null -w '%{http_code}' \
+            --connect-timeout 10 \
+            --max-time 30 \
+            --config - \
+            -X POST \
+            --data-urlencode "chat_id=${TG_CHAT_ID}" \
+            --data-urlencode "text=${plain}" \
+            --data-urlencode "disable_web_page_preview=true" \
+            <<< "url = \"https://api.telegram.org/bot${TG_BOT_TOKEN}/sendMessage\"" \
+            2>/dev/null || echo "000")"
+    fi
+
     if [[ "$response" != "200" ]]; then
         log_warn "Telegram notification failed (HTTP ${response})"
     fi
@@ -347,12 +537,16 @@ ERRORS=""
 add_error() {
     local section="$1"; shift
     local detail="$*"
-    ERRORS+="\n<b>[${section}]</b> ${detail}\n"
+    local esc_section esc_detail esc_host
+    esc_section="$(html_escape "$section")"
+    esc_detail="$(html_escape "$detail")"
+    esc_host="$(html_escape "$HOSTNAME_LABEL")"
+    ERRORS+=$'\n'"<b>[${esc_section}]</b> ${esc_detail}"
     # Immediate critical alert: notify as soon as a high/critical error occurs,
     # not only in the end-of-run summary. Toggle with NOTIFY_IMMEDIATE=false.
     if [[ "${NOTIFY_IMMEDIATE:-true}" == "true" ]]; then
         notify_telegram \
-            "<b>🚨 [${HOSTNAME_LABEL}] CRITICAL</b>\n[${section}] ${detail}\n\n(Sent immediately; full summary follows at end of run.)"
+            "<b>🚨 [${esc_host}] CRITICAL</b>"$'\n'"<b>[${esc_section}]</b> ${esc_detail}"$'\n'$'\n'"(Sent immediately; full summary follows at end of run.)"
     fi
 }
 
@@ -361,7 +555,10 @@ WARNINGS=""
 add_warning() {
     local section="$1"; shift
     local detail="$*"
-    WARNINGS+="\n<b>[${section}]</b> ${detail}\n"
+    local esc_section esc_detail
+    esc_section="$(html_escape "$section")"
+    esc_detail="$(html_escape "$detail")"
+    WARNINGS+=$'\n'"<b>[${esc_section}]</b> ${esc_detail}"
 }
 
 # ─── Lock management (atomic via flock) ───────────────────────────────────────
@@ -370,44 +567,95 @@ LOCK_FILE="${LOCK_FILE:-/var/lock/controlled-system-update.lock}"
 LOCK_FD=200
 
 acquire_lock() {
-    eval "exec ${LOCK_FD}>\"$LOCK_FILE\""
-    if ! flock -n ${LOCK_FD}; then
-        local lock_pids
-        lock_pids="$(lslocks -o PID -n "$LOCK_FILE" 2>/dev/null | tr -d '\n' || echo 'unknown')"
+    mkdir -p "$(dirname "$LOCK_FILE")" 2>/dev/null || true
+    # Open in append mode (>>) so a blocked second instance never truncates
+    # the active holder's lock file before flock -n fails.
+    exec 200>>"$LOCK_FILE"
+    if ! flock -n "$LOCK_FD"; then
+        local lock_real lock_pids=""
+        lock_real="$(readlink -f "$LOCK_FILE" 2>/dev/null || printf '%s' "$LOCK_FILE")"
+        if command -v lslocks &>/dev/null; then
+            lock_pids="$(lslocks -u -n -o PID,PATH 2>/dev/null \
+                | awk -v p="$lock_real" '$2 == p {print $1}' \
+                | sort -u | tr '\n' ' ' | sed 's/ *$//' || true)"
+        fi
+        if [[ -z "$lock_pids" && -r "$LOCK_FILE" ]]; then
+            lock_pids="$(head -1 "$LOCK_FILE" 2>/dev/null | tr -dc '0-9' || true)"
+        fi
+        [[ -z "$lock_pids" ]] && lock_pids="unknown"
         log_error "Another update is already running (PID: ${lock_pids})"
         exit 1
     fi
-    echo $$ >&${LOCK_FD}
+    printf '%s\n' "$$" > "$LOCK_FILE" 2>/dev/null || true
     # flock is automatically released when the process exits — no trap needed
 }
 
 # ─── Update functions ────────────────────────────────────────────────────────
 
+# Helper: extract service names from `needrestart -b` output.
+# `needrestart -b` emits two-field lines: `NEEDRESTART-SVC: ssh.service`
+parse_needrestart_services() {
+    awk '/^NEEDRESTART-SVC:/ {print $2}'
+}
+
 update_os_packages() {
     log_info "=== OS Package Update ==="
 
-    # Apply package holds if configured
+    # Apply package holds if configured (read into array to avoid globbing)
     if [[ -n "$PKG_HOLDS" ]]; then
         log_info "Holding packages: $PKG_HOLDS"
-        for pkg in $PKG_HOLDS; do
+        local -a hold_pkgs=()
+        read -ra hold_pkgs <<< "$PKG_HOLDS"
+        local pkg
+        for pkg in "${hold_pkgs[@]}"; do
             apt-mark hold "$pkg" 2>/dev/null || true
         done
     fi
 
+    local -a apt_flags
+    mapfile -t apt_flags < <(apt_opts)
+
+    # Self-heal an interrupted dpkg state (e.g. from an earlier crash or OOM)
+    # before running apt-get, otherwise apt-get upgrade aborts immediately.
+    if [[ -n "$(dpkg --audit 2>/dev/null || true)" ]]; then
+        log_warn "Detected interrupted dpkg state — running dpkg --configure -a"
+        if ! timeout --signal=TERM --kill-after=30s "$APT_TIMEOUT" \
+            env DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 \
+            dpkg --configure -a --force-confdef --force-confold >> "$LOG_FILE" 2>&1; then
+            add_error "OS" "dpkg --configure -a failed while recovering interrupted package state"
+            log_error "dpkg --configure -a failed"
+            return 1
+        fi
+    fi
+
+    local log_start excerpt
+    log_start="$(log_line_count)"
     log_info "Running apt-get update..."
-    if ! DEBIAN_FRONTEND=noninteractive apt-get update -qq >> "$LOG_FILE" 2>&1; then
-        add_error "OS" "apt-get update failed"
+    if ! timeout --signal=TERM --kill-after=30s "$APT_TIMEOUT" \
+        env DEBIAN_FRONTEND=noninteractive \
+        apt-get update -qq \
+        -o DPkg::Lock::Timeout=180 \
+        -o Acquire::Retries=3 \
+        -o Acquire::http::Timeout=30 \
+        -o Acquire::https::Timeout=30 \
+        >> "$LOG_FILE" 2>&1; then
+        excerpt="$(log_excerpt_since "$log_start" 3)"
+        add_error "OS" "apt-get update failed${excerpt:+: ${excerpt}}"
         log_error "apt-get update failed"
         return 1
     fi
 
+    log_start="$(log_line_count)"
     log_info "Running apt-get upgrade (apt ${APT_MAJOR}.x, ${DPKG_ARCH})..."
-    local -a apt_flags
-    mapfile -t apt_flags < <(apt_opts)
-    if ! DEBIAN_FRONTEND=noninteractive apt-get upgrade -y \
+    # NEEDRESTART_SUSPEND=1 prevents apt's dpkg hook from running needrestart
+    # redundantly/interactively; we invoke needrestart cleanly once below.
+    if ! timeout --signal=TERM --kill-after=30s "$APT_TIMEOUT" \
+        env DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 \
+        apt-get upgrade -y \
         "${apt_flags[@]}" \
         >> "$LOG_FILE" 2>&1; then
-        add_error "OS" "apt-get upgrade failed"
+        excerpt="$(log_excerpt_since "$log_start" 3)"
+        add_error "OS" "apt-get upgrade failed${excerpt:+: ${excerpt}}"
         log_error "apt-get upgrade failed"
         if (( APT_MAJOR >= 3 )); then
             # apt 3.x (Ubuntu 26.04+) records transactions and can roll back.
@@ -418,11 +666,15 @@ update_os_packages() {
     fi
 
     if [[ "$DIST_UPGRADE" == "true" ]]; then
+        log_start="$(log_line_count)"
         log_info "Running apt-get dist-upgrade (DIST_UPGRADE=true)..."
-        if ! DEBIAN_FRONTEND=noninteractive apt-get dist-upgrade -y \
+        if ! timeout --signal=TERM --kill-after=30s "$APT_TIMEOUT" \
+            env DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 \
+            apt-get dist-upgrade -y \
             "${apt_flags[@]}" \
             >> "$LOG_FILE" 2>&1; then
-            add_error "OS" "apt-get dist-upgrade failed"
+            excerpt="$(log_excerpt_since "$log_start" 3)"
+            add_error "OS" "apt-get dist-upgrade failed${excerpt:+: ${excerpt}}"
             log_error "apt-get dist-upgrade failed"
             return 1
         fi
@@ -432,7 +684,11 @@ update_os_packages() {
 
     if [[ "$AUTO_REMOVE" == "true" ]]; then
         log_info "Running apt-get autoremove (AUTO_REMOVE=true)..."
-        if ! DEBIAN_FRONTEND=noninteractive apt-get autoremove -y >> "$LOG_FILE" 2>&1; then
+        if ! timeout --signal=TERM --kill-after=30s "$APT_TIMEOUT" \
+            env DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 \
+            apt-get autoremove -y \
+            -o DPkg::Lock::Timeout=180 \
+            >> "$LOG_FILE" 2>&1; then
             add_warning "OS" "apt-get autoremove had issues (non-fatal)"
             log_warn "apt-get autoremove had issues"
         fi
@@ -441,21 +697,24 @@ update_os_packages() {
     fi
 
     log_info "Running apt-get autoclean..."
-    DEBIAN_FRONTEND=noninteractive apt-get autoclean -y >> "$LOG_FILE" 2>&1 || true
+    timeout --signal=TERM --kill-after=30s 300 \
+        env DEBIAN_FRONTEND=noninteractive \
+        apt-get autoclean -y -o DPkg::Lock::Timeout=180 >> "$LOG_FILE" 2>&1 || true
 
     # Run needrestart to check for services needing restart after library upgrades
     if command -v needrestart &>/dev/null; then
         log_info "Running needrestart to identify services needing restart..."
         local nr_output
-        nr_output="$(needrestart -b 2>/dev/null || true)"
+        nr_output="$(timeout --signal=TERM --kill-after=30s 120 needrestart -b 2>/dev/null || true)"
         if [[ -n "$nr_output" ]]; then
-            # Check if any services need restarting
             local nr_services
-            nr_services="$(echo "$nr_output" | grep -E '^NEEDRESTART-SVC' | awk '{print $3}' || true)"
+            nr_services="$(printf '%s\n' "$nr_output" | parse_needrestart_services || true)"
             if [[ -n "$nr_services" ]]; then
-                log_info "needrestart identified services to restart: $(echo "$nr_services" | tr '\n' ' ')"
-                # Restart services via needrestart in batch mode (non-interactive)
-                needrestart -r a 2>/dev/null >> "$LOG_FILE" 2>&1 || true
+                log_info "needrestart identified services to restart: $(printf '%s\n' "$nr_services" | tr '\n' ' ')"
+                # Restart services via needrestart in automatic non-interactive mode
+                timeout --signal=TERM --kill-after=30s 300 \
+                    env DEBIAN_FRONTEND=noninteractive \
+                    needrestart -r a >> "$LOG_FILE" 2>&1 || true
                 log_info "Service restarts completed via needrestart"
             else
                 log_info "needrestart: no services need restarting"
@@ -465,13 +724,13 @@ update_os_packages() {
         log_info "needrestart not installed, skipping service restart check"
     fi
 
-    # Log whether a reboot is required (informational — reboot is always compulsory)
+    # Log whether a reboot is required
     if reboot_is_required; then
         local reboot_pkgs=""
         if [[ -f /run/reboot-required.pkgs ]]; then
             reboot_pkgs="$(sort -u /run/reboot-required.pkgs 2>/dev/null | tr '\n' ' ')"
         fi
-        log_info "System reboot is required${reboot_pkgs:+ (packages: ${reboot_pkgs})} — compulsory reboot will follow"
+        log_info "System reboot is required${reboot_pkgs:+ (packages: ${reboot_pkgs})}"
     fi
 
     log_info "OS package update complete"
@@ -487,9 +746,17 @@ update_snap_packages() {
         log_info "Snap updates disabled, skipping"
         return 0
     fi
+    if command -v systemctl &>/dev/null; then
+        if ! systemctl is-active --quiet snapd.service 2>/dev/null \
+            && ! systemctl is-active --quiet snapd.socket 2>/dev/null; then
+            log_info "snapd service/socket not active, skipping"
+            return 0
+        fi
+    fi
 
     log_info "Running snap refresh..."
-    if ! snap refresh >> "$LOG_FILE" 2>&1; then
+    if ! timeout --signal=TERM --kill-after=30s "$SNAP_TIMEOUT" \
+        snap refresh >> "$LOG_FILE" 2>&1; then
         add_warning "Snap" "snap refresh had issues (non-fatal)"
         log_warn "snap refresh had issues"
     fi
@@ -507,6 +774,22 @@ update_docker_images() {
         return 0
     fi
 
+    # Wait briefly if docker.service was just restarted by needrestart
+    local wait_i=0
+    while ! docker info >/dev/null 2>&1; do
+        if (( wait_i >= 15 )); then
+            if command -v systemctl &>/dev/null && systemctl is-enabled --quiet docker.service 2>/dev/null; then
+                add_warning "Docker" "Docker daemon is not responding — skipping image updates"
+                log_warn "Docker daemon not responding"
+            else
+                log_info "Docker daemon not running, skipping"
+            fi
+            return 0
+        fi
+        sleep 3
+        wait_i=$((wait_i + 3))
+    done
+
     # Get all running containers with their images
     local containers
     containers="$(docker ps --format '{{.Names}}|{{.Image}}' 2>/dev/null || true)"
@@ -519,11 +802,13 @@ update_docker_images() {
     local failed=0
 
     # Group containers by Compose project for efficient batch recreation
-    local compose_projects=""
+    local -a compose_projects=()
+    local -A seen_projects=()
 
     while IFS='|' read -r name image; do
-        # Skip images that are locally built (image IDs are 12-char hex strings)
-        if [[ "$image" =~ ^[a-f0-9]{12}$ ]]; then
+        [[ -z "$name" ]] && continue
+        # Skip images that are locally built (bare 12..64-char hex IDs or sha256:...)
+        if [[ "$image" =~ ^(sha256:)?[a-f0-9]{12,64}$ ]]; then
             log_info "Skipping locally-built image (ID): $image (container: $name)"
             continue
         fi
@@ -537,9 +822,9 @@ update_docker_images() {
         )"
 
         if [[ -n "$compose_project" ]]; then
-            # Track unique compose projects
-            if ! echo "$compose_projects" | grep -qF "|${compose_project}|"; then
-                compose_projects="${compose_projects}|${compose_project}|"
+            if [[ -z "${seen_projects[$compose_project]:-}" ]]; then
+                seen_projects["$compose_project"]=1
+                compose_projects+=("$compose_project")
             fi
             continue
         fi
@@ -559,7 +844,8 @@ update_docker_images() {
         esac
 
         log_info "Pulling image: $image (container: $name${pull_platform:+, ${pull_platform}})"
-        if docker pull ${pull_platform:+--platform "$pull_platform"} "$image" >> "$LOG_FILE" 2>&1; then
+        if timeout --signal=TERM --kill-after=30s "$DOCKER_TIMEOUT" \
+            docker pull ${pull_platform:+--platform "$pull_platform"} "$image" >> "$LOG_FILE" 2>&1; then
             local new_id old_id
             new_id="$(docker inspect --format '{{.Id}}' "$image" 2>/dev/null || echo "")"
             old_id="$(docker inspect --format '{{.Image}}' "$name" 2>/dev/null || echo "")"
@@ -575,82 +861,116 @@ update_docker_images() {
     done <<< "$containers"
 
     # Process Compose projects as a group
-    for project in $(echo "$compose_projects" | tr '|' '\n' | grep -v '^$'); do
-        local compose_files
+    local project
+    for project in "${compose_projects[@]}"; do
+        local first_cid compose_files compose_dir
+        first_cid="$(docker ps --filter "label=com.docker.compose.project=$project" -q 2>/dev/null | head -1)"
+        [[ -z "$first_cid" ]] && continue
+
         compose_files="$(
             docker inspect \
                 --format '{{ index .Config.Labels "com.docker.compose.project.config_files" }}' \
-                "$(docker ps --filter "label=com.docker.compose.project=$project" -q 2>/dev/null | head -1)" \
-                2>/dev/null || true
+                "$first_cid" 2>/dev/null || true
         )"
-        local compose_dir
         compose_dir="$(
             docker inspect \
                 --format '{{ index .Config.Labels "com.docker.compose.project.working_dir" }}' \
-                "$(docker ps --filter "label=com.docker.compose.project=$project" -q 2>/dev/null | head -1)" \
-                2>/dev/null || true
+                "$first_cid" 2>/dev/null || true
         )"
 
-        if [[ -n "$compose_dir" && -n "$compose_files" ]]; then
-            log_info "Updating Compose project: $project (dir: $compose_dir)"
-            if (cd "$compose_dir" && docker compose pull >> "$LOG_FILE" 2>&1 && \
-                docker compose up -d --force-recreate >> "$LOG_FILE" 2>&1); then
-                updated=$((updated + 1))
-                log_info "Compose project $project updated"
-            else
-                add_error "Docker" "Failed to update Compose project $project"
-                failed=$((failed + 1))
-            fi
-        elif [[ -n "$compose_dir" ]]; then
-            # Fallback: find compose file manually
-            local compose_file=""
+        # Build explicit -f arguments from com.docker.compose.project.config_files
+        # (comma-separated) so non-default filenames like compose.prod.yml work.
+        local -a compose_f_args=()
+        if [[ -n "$compose_files" ]]; then
+            local -a raw_files=()
+            local cf
+            IFS=',' read -ra raw_files <<< "$compose_files"
+            for cf in "${raw_files[@]}"; do
+                [[ -z "$cf" ]] && continue
+                if [[ -f "$cf" ]]; then
+                    compose_f_args+=(-f "$cf")
+                elif [[ -n "$compose_dir" && -f "${compose_dir}/${cf}" ]]; then
+                    compose_f_args+=(-f "${compose_dir}/${cf}")
+                fi
+            done
+        fi
+
+        # Fallback: search standard compose filenames in working_dir
+        if [[ ${#compose_f_args[@]} -eq 0 && -n "$compose_dir" ]]; then
+            local f
             for f in docker-compose.yml docker-compose.yaml compose.yml compose.yaml; do
                 if [[ -f "${compose_dir}/${f}" ]]; then
-                    compose_file="${compose_dir}/${f}"
+                    compose_f_args=(-f "${compose_dir}/${f}")
                     break
                 fi
             done
-            if [[ -n "$compose_file" ]]; then
-                log_info "Updating Compose project: $project (file: $compose_file)"
-                if (cd "$compose_dir" && docker compose -f "$compose_file" pull >> "$LOG_FILE" 2>&1 && \
-                    docker compose -f "$compose_file" up -d --force-recreate >> "$LOG_FILE" 2>&1); then
-                    updated=$((updated + 1))
-                    log_info "Compose project $project updated"
-                else
-                    add_error "Docker" "Failed to update Compose project $project"
-                    failed=$((failed + 1))
-                fi
-            else
-                add_warning "Docker" "Compose project $project: no compose file found"
+        fi
+
+        if [[ -z "$compose_dir" || ! -d "$compose_dir" || ${#compose_f_args[@]} -eq 0 ]]; then
+            add_warning "Docker" "Compose project $project: no compose file found (dir: ${compose_dir:-unknown})"
+            continue
+        fi
+
+        log_info "Updating Compose project: $project (dir: $compose_dir)"
+        # Pull registry images (ignoring locally built services) and run `up -d`
+        # WITHOUT --force-recreate so Compose only recreates containers whose
+        # image or config actually changed, avoiding needless nightly downtime.
+        if (
+            cd "$compose_dir" || exit 1
+            if ! timeout --signal=TERM --kill-after=30s "$DOCKER_TIMEOUT" \
+                docker compose "${compose_f_args[@]}" pull --ignore-buildable >> "$LOG_FILE" 2>&1; then
+                # Older Compose versions may not support --ignore-buildable
+                timeout --signal=TERM --kill-after=30s "$DOCKER_TIMEOUT" \
+                    docker compose "${compose_f_args[@]}" pull >> "$LOG_FILE" 2>&1 || exit 1
             fi
+            timeout --signal=TERM --kill-after=30s "$DOCKER_TIMEOUT" \
+                docker compose "${compose_f_args[@]}" up -d >> "$LOG_FILE" 2>&1
+        ); then
+            updated=$((updated + 1))
+            log_info "Compose project $project updated"
+        else
+            add_error "Docker" "Failed to update Compose project $project"
+            failed=$((failed + 1))
         fi
     done
 
     # Prune dangling images
     log_info "Pruning dangling images..."
-    docker image prune -f >> "$LOG_FILE" 2>&1 || true
+    timeout --signal=TERM --kill-after=30s 300 \
+        docker image prune -f >> "$LOG_FILE" 2>&1 || true
 
     log_info "Docker update complete: $updated projects updated, $failed failed"
 }
 
 run_hermes() {
-    hermes_privileged_cmd env \
-        HOME="$HERMES_USER_HOME" \
-        HERMES_HOME="$HERMES_HOME" \
-        "$HERMES_CLI" "$@"
+    local -a env_args
+    mapfile -t env_args < <(hermes_env_args)
+    hermes_privileged_cmd env "${env_args[@]}" "$HERMES_CLI" "$@"
 }
 
 run_hermes_with_timeout() {
+    local -a env_args
+    mapfile -t env_args < <(hermes_env_args)
     # hermes_privileged_cmd must wrap timeout (not the other way round):
     # timeout(1) execs its argument, and a shell function is not a binary.
     hermes_privileged_cmd timeout \
         --signal=TERM \
         --kill-after=30s \
         "$HERMES_SKILLS_TIMEOUT" \
-        env \
-        HOME="$HERMES_USER_HOME" \
-        HERMES_HOME="$HERMES_HOME" \
-        "$HERMES_CLI" "$@"
+        env "${env_args[@]}" "$HERMES_CLI" "$@"
+}
+
+# Return 0 if Hermes is installed as a SYSTEM systemd unit (hermes-gateway.service),
+# regardless of whether the unit is currently active, inactive, or failed.
+# Checking `systemctl is-active` alone is wrong when the gateway crashed: a down
+# system unit returns inactive and would be misclassified as a user gateway.
+hermes_is_system_gateway() {
+    if command -v systemctl &>/dev/null; then
+        if systemctl cat hermes-gateway.service >/dev/null 2>&1; then
+            return 0
+        fi
+    fi
+    [[ -f /etc/systemd/system/hermes-gateway.service || -f /lib/systemd/system/hermes-gateway.service || -f /usr/lib/systemd/system/hermes-gateway.service ]]
 }
 
 # Detect a genuinely running Hermes gateway.
@@ -660,7 +980,7 @@ run_hermes_with_timeout() {
 # script's own subshell, an agent session running a diagnostic). A false
 # positive hides a dead gateway; a false negative triggers a pointless
 # restart. Match the actual interpreter invocation, and accept the systemd
-# user unit as an equally authoritative signal.
+# system or user unit as an equally authoritative signal.
 gateway_is_running() {
     if pgrep -f 'hermes_cli\.main[[:space:]]+gateway[[:space:]]+run' >/dev/null 2>&1; then
         return 0
@@ -669,12 +989,15 @@ gateway_is_running() {
     if pgrep -f 'venv/bin/python.*gateway[[:space:]]+run' >/dev/null 2>&1; then
         return 0
     fi
-    # systemd user unit (root-owned installs typically use this)
     if command -v systemctl &>/dev/null; then
-        if systemctl --user is-active --quiet hermes-gateway.service 2>/dev/null; then
+        if systemctl is-active --quiet hermes-gateway.service 2>/dev/null; then
             return 0
         fi
-        if systemctl is-active --quiet hermes-gateway.service 2>/dev/null; then
+        # Check the Hermes user's systemd --user unit with their runtime bus env
+        local -a env_args
+        mapfile -t env_args < <(hermes_env_args)
+        if hermes_privileged_cmd env "${env_args[@]}" \
+            systemctl --user is-active --quiet hermes-gateway.service 2>/dev/null; then
             return 0
         fi
     fi
@@ -705,26 +1028,32 @@ restart_hermes_gateway() {
 
     log_info "Restarting Hermes gateway (bounded to ${HERMES_GATEWAY_RESTART_TIMEOUT}s)..."
 
-    # PRIVILEGE SELECTION (2026-09-27 fix): a SYSTEM gateway
-    # (systemctl hermes-gateway.service) refuses restart from a non-root
-    # user ("System gateway restart requires root"), while a USER gateway
-    # must be restarted by its owning user. Restarting with the wrong
-    # privilege always fails, which made this recovery path dead code on
-    # root-hosted gateways (observed 2026-09-26/27: hermes update rc=1 ->
-    # recovery -> restart run as $HERMES_USER -> "requires root" -> whole
-    # run marked failed even though the code had pulled fine).
+    local -a env_args
+    mapfile -t env_args < <(hermes_env_args)
+
+    # PRIVILEGE SELECTION: a SYSTEM gateway (hermes-gateway.service installed
+    # at system scope) refuses restart from a non-root user ("System gateway
+    # restart requires root"), even when it is currently stopped/failed.
+    # A USER gateway must be restarted as $HERMES_USER with its user D-Bus env.
     local restart_rc=0
-    if systemctl is-active --quiet hermes-gateway.service 2>/dev/null; then
-        log_info "System gateway detected (hermes-gateway.service) - restarting as root"
+    if hermes_is_system_gateway; then
+        log_info "System gateway detected (hermes-gateway.service) — restarting as root"
         if [[ $EUID -eq 0 ]]; then
             timeout \
                 --signal=TERM \
                 --kill-after=30s \
                 "$HERMES_GATEWAY_RESTART_TIMEOUT" \
-                env \
-                HOME="$HERMES_USER_HOME" \
-                HERMES_HOME="$HERMES_HOME" \
+                env "${env_args[@]}" \
                 "$HERMES_CLI" gateway restart >>"$LOG_FILE" 2>&1 || restart_rc=$?
+            if (( restart_rc != 0 )) && command -v systemctl &>/dev/null; then
+                log_warn "hermes gateway restart failed (rc=$restart_rc) — falling back to systemctl restart hermes-gateway.service"
+                restart_rc=0
+                timeout \
+                    --signal=TERM \
+                    --kill-after=30s \
+                    "$HERMES_GATEWAY_RESTART_TIMEOUT" \
+                    systemctl restart hermes-gateway.service >>"$LOG_FILE" 2>&1 || restart_rc=$?
+            fi
         elif sudo -n true 2>/dev/null; then
             # tee as root: the redirect would otherwise run in the unprivileged
             # shell and fail on the root-owned $LOG_FILE (ShellCheck SC2024).
@@ -732,26 +1061,33 @@ restart_hermes_gateway() {
                 --signal=TERM \
                 --kill-after=30s \
                 "$HERMES_GATEWAY_RESTART_TIMEOUT" \
-                env \
-                HOME="$HERMES_USER_HOME" \
-                HERMES_HOME="$HERMES_HOME" \
+                env "${env_args[@]}" \
                 "$HERMES_CLI" gateway restart 2>&1 \
                 | sudo -n tee -a "$LOG_FILE" >/dev/null
             restart_rc=${PIPESTATUS[0]}
+            if (( restart_rc != 0 )) && command -v systemctl &>/dev/null; then
+                log_warn "hermes gateway restart failed (rc=$restart_rc) — falling back to sudo systemctl restart hermes-gateway.service"
+                sudo -n timeout \
+                    --signal=TERM \
+                    --kill-after=30s \
+                    "$HERMES_GATEWAY_RESTART_TIMEOUT" \
+                    systemctl restart hermes-gateway.service 2>&1 \
+                    | sudo -n tee -a "$LOG_FILE" >/dev/null
+                restart_rc=${PIPESTATUS[0]}
+            fi
         else
-            log_warn "System gateway detected but not root and no passwordless sudo - cannot restart"
+            log_warn "System gateway detected but not root and no passwordless sudo — cannot restart"
             return 1
         fi
     else
-        # User gateway: keep the privilege drop (git dubious-ownership etc.).
-        # timeout must stay OUTSIDE runuser.
+        # User gateway: keep the privilege drop (git dubious-ownership etc.)
+        # and pass user runtime bus env so `systemctl --user` succeeds.
+        # timeout must stay INSIDE hermes_privileged_cmd (timeout execs binaries, not functions).
         hermes_privileged_cmd timeout \
             --signal=TERM \
             --kill-after=30s \
             "$HERMES_GATEWAY_RESTART_TIMEOUT" \
-            env \
-            HOME="$HERMES_USER_HOME" \
-            HERMES_HOME="$HERMES_HOME" \
+            env "${env_args[@]}" \
             "$HERMES_CLI" gateway restart >>"$LOG_FILE" 2>&1 || restart_rc=$?
     fi
 
@@ -800,6 +1136,8 @@ repair_hermes_git_repo() {
 # script. This pre-flight hands every root-owned file back to the directory's
 # owner (only those files; it never touches other users' ownership) so the
 # nightly update self-heals instead of failing until a human chowns by hand.
+# Uses `chown -h` so symlinks (e.g. venv/bin/python3 -> /usr/bin/python3)
+# are NEVER dereferenced onto system binaries.
 repair_hermes_install_ownership() {
     [[ $EUID -eq 0 ]] || return 0   # needs root to chown; harmless no-op otherwise
     [[ -x "$HERMES_CLI" ]] || return 0
@@ -815,18 +1153,18 @@ repair_hermes_install_ownership() {
     # Nothing to do for root-owned installs (root-owned files are expected).
     (( owner_uid != 0 )) || return 0
 
-    bad_count="$(find "$install_dir" -xdev -uid 0 -print 2>/dev/null | wc -l)"
+    bad_count="$(find "$install_dir" -xdev -uid 0 -print 2>/dev/null | wc -l | tr -d ' ')"
     (( bad_count > 0 )) || return 0
 
     log_warn "Found $bad_count root-owned file(s) in $install_dir — repairing ownership to $owner_uid:$owner_gid"
     if find "$install_dir" -xdev -uid 0 \
-        -exec chown "$owner_uid:$owner_gid" {} + >> "$LOG_FILE" 2>&1; then
+        -exec chown -h "$owner_uid:$owner_gid" {} + >> "$LOG_FILE" 2>&1; then
         add_warning "Hermes" \
-            "Repaired $bad_count root-owned file(s) in $install_dir (chown to $owner_uid) — 'hermes update' would have refused to run; find what ran pip as root against the venv"
+            "Repaired $bad_count root-owned file(s) in $install_dir (chown -h to $owner_uid) — 'hermes update' would have refused to run; find what ran pip as root against the venv"
         log_info "Ownership repair complete"
     else
         add_error "Hermes" \
-            "Could not chown $bad_count root-owned file(s) in $install_dir — 'hermes update' will likely refuse to run; MANUAL: sudo chown -R $owner_uid:$owner_gid $install_dir"
+            "Could not chown $bad_count root-owned file(s) in $install_dir — 'hermes update' will likely refuse to run; MANUAL: sudo chown -hR $owner_uid:$owner_gid $install_dir"
         return 1
     fi
     return 0
@@ -847,63 +1185,101 @@ update_hermes_agent() {
 
     # Pre-flight: the updater refuses to run on a checkout containing
     # root-owned files; repair them (as the install's owner) first.
-    repair_hermes_install_ownership
+    repair_hermes_install_ownership || true
 
     local old_version new_version
-    old_version="$(run_hermes --version 2>/dev/null || printf 'unknown')"
+    old_version="$(run_hermes --version 2>/dev/null | head -1 || printf 'unknown')"
+    [[ -z "$old_version" ]] && old_version="unknown"
     log_info "Current Hermes version: $old_version"
 
+    local -a env_args
+    mapfile -t env_args < <(hermes_env_args)
+
     log_info "Running supported Hermes updater (as user: $HERMES_USER)..."
-    local update_rc=0
+    local log_start update_rc=0 excerpt=""
+    log_start="$(log_line_count)"
     hermes_privileged_cmd timeout \
         --signal=TERM \
         --kill-after=30s \
         "$HERMES_UPDATE_TIMEOUT" \
-        env \
-        HOME="$HERMES_USER_HOME" \
-        HERMES_HOME="$HERMES_HOME" \
+        env "${env_args[@]}" \
         "$HERMES_CLI" update --yes >>"$LOG_FILE" 2>&1 || update_rc=$?
 
-    new_version="$(run_hermes --version 2>/dev/null || printf 'unknown')"
+    new_version="$(run_hermes --version 2>/dev/null | head -1 || printf 'unknown')"
+    [[ -z "$new_version" ]] && new_version="unknown"
 
     # Consecutive-failure escalation (2026-09-27): after N failures in a row,
-    # repair the install git repo and say so loudly in the notification.
+    # repair the install git repo and retry once so the host can self-heal in
+    # the same run instead of waiting another 24 hours.
     local fail_file="${HERMES_STATE_DIR}/hermes-update-failures" fail_count=0
     mkdir -p "$HERMES_STATE_DIR" 2>/dev/null || true
     [[ -r "$fail_file" ]] && fail_count="$(head -1 "$fail_file" 2>/dev/null || printf '0')"
     [[ "$fail_count" =~ ^[0-9]+$ ]] || fail_count=0
 
     if (( update_rc != 0 )); then
-        # A very common partial failure: the new code IS pulled and installed,
-        # but the updater's own gateway relaunch or dashboard cleanup crashed
-        # (e.g. an ImportError from mixed sys.modules against the new
-        # checkout). The checkout is fine; only the running processes are
-        # stale. A bounded `hermes gateway restart` recovers this without
-        # human intervention — retrying `hermes update` would not.
         if (( update_rc == 124 || update_rc == 137 )); then
+            fail_count=$((fail_count + 1))
+            printf '%s\n' "$fail_count" > "$fail_file" 2>/dev/null || true
             add_error "Hermes" "hermes update timed out after ${HERMES_UPDATE_TIMEOUT}s"
             log_error "Hermes update timed out"
+            # Do not leave the gateway dead if the updater stopped it before timing out.
+            if ! gateway_is_running; then
+                log_warn "Gateway not running after timed-out update — attempting restart"
+                restart_hermes_gateway || true
+            fi
             return 1
         fi
 
+        excerpt="$(log_excerpt_since "$log_start" 3)"
         fail_count=$((fail_count + 1))
         printf '%s\n' "$fail_count" > "$fail_file" 2>/dev/null || true
+
         if (( HERMES_UPDATE_FAIL_THRESHOLD > 0 && fail_count >= HERMES_UPDATE_FAIL_THRESHOLD )); then
             log_warn "hermes update has now failed $fail_count consecutive run(s) — attempting git repository repair"
             if repair_hermes_git_repo; then
-                add_warning "Hermes" "hermes update failed $fail_count consecutive time(s); ran git fsck/gc repair on the install repo — investigate if failures continue"
+                log_info "Retrying hermes update --yes after git repair..."
+                update_rc=0
+                log_start="$(log_line_count)"
+                hermes_privileged_cmd timeout \
+                    --signal=TERM \
+                    --kill-after=30s \
+                    "$HERMES_UPDATE_TIMEOUT" \
+                    env "${env_args[@]}" \
+                    "$HERMES_CLI" update --yes >>"$LOG_FILE" 2>&1 || update_rc=$?
+                new_version="$(run_hermes --version 2>/dev/null | head -1 || printf 'unknown')"
+                [[ -z "$new_version" ]] && new_version="unknown"
+                if (( update_rc == 0 )); then
+                    printf '0\n' > "$fail_file" 2>/dev/null || true
+                    add_warning "Hermes" "hermes update succeeded on retry after git fsck/gc repair ($old_version -> $new_version)"
+                    log_info "Hermes update succeeded after git repair"
+                else
+                    excerpt="$(log_excerpt_since "$log_start" 3)"
+                    add_warning "Hermes" "hermes update failed $fail_count consecutive time(s); ran git fsck/gc repair and retried (rc=$update_rc) — investigate if failures continue"
+                fi
             else
                 add_warning "Hermes" "hermes update failed $fail_count consecutive time(s) and git repair could not run — MANUAL INTERVENTION REQUIRED (run 'git fsck' in the Hermes install dir)"
             fi
         fi
+    fi
 
+    if (( update_rc != 0 )); then
+        # A common partial failure: the new code IS pulled and installed,
+        # but the updater's own gateway relaunch or dashboard cleanup crashed
+        # (e.g. an ImportError from mixed sys.modules against the new
+        # checkout). A bounded `hermes gateway restart` recovers this without
+        # human intervention.
         log_warn "hermes update exited non-zero (rc=$update_rc) — attempting gateway recovery"
         if restart_hermes_gateway; then
-            add_warning "Hermes" \
-                "hermes update exited $update_rc but the code was pulled and the gateway restarted cleanly (recovered)"
+            if [[ "$new_version" != "$old_version" && "$new_version" != "unknown" ]]; then
+                add_warning "Hermes" \
+                    "hermes update exited $update_rc after updating ($old_version -> $new_version); gateway restarted cleanly (recovered)"
+            else
+                add_warning "Hermes" \
+                    "hermes update exited $update_rc (version unchanged: $new_version); gateway is running${excerpt:+ — ${excerpt}}"
+            fi
             log_info "Recovered from partial Hermes update failure"
         else
-            add_error "Hermes" "hermes update failed (rc=$update_rc) and gateway recovery did not succeed"
+            add_error "Hermes" "hermes update failed (rc=$update_rc) and gateway recovery did not succeed${excerpt:+: ${excerpt}}"
             log_error "Hermes update failed and could not be recovered"
             return 1
         fi
@@ -1010,7 +1386,7 @@ verify_required_hermes_skills() {
     local missing=0
 
     if ! inventory="$(
-        run_hermes skills list --source hub 2>>"$LOG_FILE"
+        run_hermes_with_timeout skills list --source hub 2>>"$LOG_FILE"
     )"; then
         add_warning \
             "Hermes Skills" \
@@ -1047,28 +1423,18 @@ update_python_packages() {
 
     # Update uv-managed tools if any (run as HERMES_USER — tools live in
     # the user's home, and root-owned files in a user home cause breakage)
-    log_info "Updating uv-installed tools..."
-    if hermes_privileged_cmd env HOME="$HERMES_USER_HOME" \
-        "$uv_bin" tool list --format json 2>/dev/null | grep -q '"name"'; then
-        local tools
-        tools="$(hermes_privileged_cmd env HOME="$HERMES_USER_HOME" \
-            "$uv_bin" tool list --format json 2>/dev/null | python3 -c "
-import sys, json
-try:
-    for t in json.load(sys.stdin):
-        print(t.get('name', ''))
-except Exception:
-    pass
-" 2>/dev/null || true)"
-        if [[ -n "$tools" ]]; then
-            for tool in $tools; do
-                log_info "Updating tool: $tool"
-                hermes_privileged_cmd env HOME="$HERMES_USER_HOME" \
-                    "$uv_bin" tool upgrade "$tool" >> "$LOG_FILE" 2>&1 || \
-                    hermes_privileged_cmd env HOME="$HERMES_USER_HOME" \
-                    "$uv_bin" tool install "$tool" >> "$LOG_FILE" 2>&1 || true
-            done
-        fi
+    local -a env_args
+    mapfile -t env_args < <(hermes_env_args)
+
+    log_info "Updating uv-installed tools (as user: $HERMES_USER)..."
+    if ! hermes_privileged_cmd timeout \
+        --signal=TERM \
+        --kill-after=30s \
+        "$PYTHON_TIMEOUT" \
+        env "${env_args[@]}" \
+        "$uv_bin" tool upgrade --all >> "$LOG_FILE" 2>&1; then
+        add_warning "Python" "uv tool upgrade --all had issues (non-fatal)"
+        log_warn "uv tool upgrade --all had issues"
     fi
     log_info "Python package update complete"
 }
@@ -1085,10 +1451,13 @@ update_npm_packages() {
     fi
 
     local outdated
-    outdated="$(npm outdated -g --format=json 2>/dev/null || echo '{}')"
-    if echo "$outdated" | python3 -c "import sys,json; d=json.load(sys.stdin); exit(0 if d else 1)" 2>/dev/null; then
+    # npm outdated exits 1 when packages are outdated; --json emits JSON map.
+    outdated="$(timeout --signal=TERM --kill-after=30s 120 npm outdated -g --json 2>/dev/null || true)"
+    [[ -z "$outdated" ]] && outdated="{}"
+    if printf '%s' "$outdated" | python3 -c "import sys,json; d=json.load(sys.stdin); sys.exit(0 if isinstance(d, dict) and d else 1)" 2>/dev/null; then
         log_info "Updating outdated global npm packages..."
-        if ! npm update -g >> "$LOG_FILE" 2>&1; then
+        if ! timeout --signal=TERM --kill-after=30s "$NPM_TIMEOUT" \
+            npm update -g >> "$LOG_FILE" 2>&1; then
             add_warning "npm" "npm update -g had issues (non-fatal)"
             log_warn "npm update -g had issues"
         fi
@@ -1100,7 +1469,7 @@ update_npm_packages() {
 
 hindsight_current_version() {
     # Returns the api_version reported by the running server, or "" if down.
-    curl -s -m 10 "$HINDSIGHT_URL/version" 2>/dev/null \
+    curl -s --connect-timeout 5 -m 10 "$HINDSIGHT_URL/version" 2>/dev/null \
         | python3 -c "import sys,json; print(json.load(sys.stdin).get('api_version',''))" \
         2>/dev/null || true
 }
@@ -1112,17 +1481,36 @@ hindsight_current_version() {
 # Running pip as root against that venv is the ORIGINAL CAUSE of the 2026-09-30
 # incident: root-owned files (venv/bin/tqdm etc.) made `hermes update` refuse
 # to run ("owned by uid 0, not the current uid 1000"). Every venv write —
-# pip install, pip show (cache), import checks — must run as the venv owner.
-# Redirections like >> "$LOG_FILE" are opened by this root shell before the
-# runuser exec, so logging is unaffected.
+# pip install, pip show (cache), import checks — must run as the venv owner,
+# with HOME set to the venv owner's home so pip caches don't hit /root.
 hindsight_privileged_pip() {
-    local venv_owner
+    local venv_owner venv_home
     venv_owner="$(stat -c '%U' "$HINDSIGHT_VENV_PY" 2>/dev/null || true)"
-    if [[ $EUID -eq 0 && -n "$venv_owner" && "$venv_owner" != "root" ]] \
+    if [[ $EUID -eq 0 && -n "$venv_owner" && "$venv_owner" != "root" && "$venv_owner" != "UNKNOWN" ]] \
         && command -v runuser &>/dev/null; then
-        runuser -u "$venv_owner" -- "$@"
+        venv_home="$(home_of_user "$venv_owner")"
+        if [[ -n "$venv_home" ]]; then
+            runuser -u "$venv_owner" -- env HOME="$venv_home" "$@"
+        else
+            runuser -u "$venv_owner" -- "$@"
+        fi
     else
         "$@"
+    fi
+}
+
+hindsight_rollback() {
+    local old_pkg_ver="$1" restart_after="${2:-false}"
+    if [[ -n "$old_pkg_ver" ]]; then
+        log_warn "Rolling back Hindsight packages to $old_pkg_ver..."
+        hindsight_privileged_pip timeout --signal=TERM --kill-after=30s "$PYTHON_TIMEOUT" \
+            "$HINDSIGHT_VENV_PY" -m pip install \
+            "hindsight-all==$old_pkg_ver" "hindsight-api==$old_pkg_ver" \
+            >> "$LOG_FILE" 2>&1 || true
+        if [[ "$restart_after" == "true" ]]; then
+            log_info "Restarting $HINDSIGHT_SERVICE after rollback..."
+            systemctl restart "$HINDSIGHT_SERVICE" >> "$LOG_FILE" 2>&1 || true
+        fi
     fi
 }
 
@@ -1158,7 +1546,8 @@ update_hindsight() {
         | awk '/^Version:/{print $2}')"
 
     log_info "Upgrading hindsight-all + hindsight-api via pip (as venv owner)..."
-    if ! hindsight_privileged_pip "$HINDSIGHT_VENV_PY" -m pip install -U hindsight-all hindsight-api \
+    if ! hindsight_privileged_pip timeout --signal=TERM --kill-after=30s "$PYTHON_TIMEOUT" \
+        "$HINDSIGHT_VENV_PY" -m pip install -U hindsight-all hindsight-api \
         >> "$LOG_FILE" 2>&1; then
         add_error "Hindsight" "pip install -U hindsight-all hindsight-api failed"
         return 1
@@ -1167,22 +1556,20 @@ update_hindsight() {
     # Pre-restart sanity check: the embedding/LLM stack must still import.
     # This catches the 2026-09-21-style torch/sentence-transformers binary
     # mismatch BEFORE we restart the service into a crash loop.
-    if ! hindsight_privileged_pip "$HINDSIGHT_VENV_PY" -c "import torch, sentence_transformers, huggingface_hub" \
+    if ! hindsight_privileged_pip timeout --signal=TERM --kill-after=30s 120 \
+        "$HINDSIGHT_VENV_PY" -c "import torch, sentence_transformers, huggingface_hub" \
         >> "$LOG_FILE" 2>&1; then
-        log_error "Post-upgrade import check failed — rolling back to $old_pkg_ver"
-        if [[ -n "$old_pkg_ver" ]]; then
-            hindsight_privileged_pip "$HINDSIGHT_VENV_PY" -m pip install \
-                "hindsight-all==$old_pkg_ver" "hindsight-api==$old_pkg_ver" \
-                >> "$LOG_FILE" 2>&1 || true
-        fi
+        log_error "Post-upgrade import check failed — rolling back to ${old_pkg_ver:-previous}"
+        hindsight_rollback "$old_pkg_ver" false
         add_error "Hindsight" \
-            "Upgrade broke torch/sentence-transformers imports; rolled back to $old_pkg_ver"
+            "Upgrade broke torch/sentence-transformers imports; rolled back to ${old_pkg_ver:-unknown}"
         return 1
     fi
 
     log_info "Restarting $HINDSIGHT_SERVICE..."
-    if ! systemctl restart "$HINDSIGHT_SERVICE"; then
-        add_error "Hindsight" "systemctl restart $HINDSIGHT_SERVICE failed"
+    if ! timeout --signal=TERM --kill-after=30s 120 systemctl restart "$HINDSIGHT_SERVICE"; then
+        hindsight_rollback "$old_pkg_ver" true
+        add_error "Hindsight" "systemctl restart $HINDSIGHT_SERVICE failed; attempted rollback to ${old_pkg_ver:-unknown}"
         return 1
     fi
 
@@ -1195,15 +1582,19 @@ update_hindsight() {
         (( waited += 5 ))
     done
     if [[ -z "$new_version" ]]; then
+        log_error "Hindsight did not answer within ${HINDSIGHT_STARTUP_TIMEOUT}s — rolling back"
+        hindsight_rollback "$old_pkg_ver" true
         add_error "Hindsight" \
-            "Server did not answer $HINDSIGHT_URL/version within ${HINDSIGHT_STARTUP_TIMEOUT}s of restart"
+            "Server did not answer $HINDSIGHT_URL/version within ${HINDSIGHT_STARTUP_TIMEOUT}s of restart; rolled back to ${old_pkg_ver:-unknown}"
         return 1
     fi
 
     local health
-    health="$(curl -s -m 10 "$HINDSIGHT_URL/health" 2>/dev/null || true)"
-    if ! grep -q '"status":"healthy"' <<<"$health"; then
-        add_error "Hindsight" "Server up (v$new_version) but /health not healthy: $health"
+    health="$(curl -s --connect-timeout 5 -m 10 "$HINDSIGHT_URL/health" 2>/dev/null || true)"
+    if ! grep -qE '"status"[[:space:]]*:[[:space:]]*"healthy"' <<<"$health"; then
+        log_error "Hindsight /health check failed ($health) — rolling back"
+        hindsight_rollback "$old_pkg_ver" true
+        add_error "Hindsight" "Server up (v$new_version) but /health not healthy: $health; rolled back to ${old_pkg_ver:-unknown}"
         return 1
     fi
 
@@ -1218,64 +1609,94 @@ update_hindsight() {
 
 # ─── Health checks ───────────────────────────────────────────────────────────
 
+# Deduplication flags so run_full_diagnostic() writes all 13 sections to the
+# report without firing duplicate immediate Telegram alerts for conditions
+# already reported by run_health_checks().
+_HEALTH_REPORTED_SYSTEMD=false
+_HEALTH_REPORTED_DOCKER_EXITED=false
+_HEALTH_REPORTED_GATEWAY=false
+_HEALTH_REPORTED_DISK=false
+_HEALTH_REPORTED_MEMORY=false
+
+# List failed/crashed/crash-looping Docker containers (excludes clean `Exited (0)`
+# one-shot init/migration containers).
+list_unhealthy_stopped_containers() {
+    docker ps -a \
+        --filter 'status=exited' \
+        --filter 'status=dead' \
+        --filter 'status=restarting' \
+        --format '{{.Names}} ({{.Status}})' 2>/dev/null \
+        | grep -vE 'Exited \(0\)' || true
+}
+
 run_health_checks() {
     log_info "=== Post-Update Health Checks ==="
     local failures=0
+    _HEALTH_REPORTED_SYSTEMD=false
+    _HEALTH_REPORTED_DOCKER_EXITED=false
+    _HEALTH_REPORTED_GATEWAY=false
+    _HEALTH_REPORTED_DISK=false
+    _HEALTH_REPORTED_MEMORY=false
 
     # Check systemd failed units
     local failed_units
     failed_units="$(systemctl --failed --no-legend 2>/dev/null | awk '{print $1}' || true)"
     if [[ -n "$failed_units" ]]; then
-        add_warning "Health" "Failed systemd units: $(echo "$failed_units" | tr '\n' ' ')"
+        _HEALTH_REPORTED_SYSTEMD=true
+        add_warning "Health" "Failed systemd units: $(printf '%s\n' "$failed_units" | tr '\n' ' ')"
         log_warn "Failed systemd units: $failed_units"
     fi
 
-    # Check Docker containers
-    if command -v docker &>/dev/null; then
-        local exited_containers
-        exited_containers="$(docker ps -a --filter 'status=exited' --filter 'status=dead' \
-            --format '{{.Names}} ({{.Status}})' 2>/dev/null || true)"
-        if [[ -n "$exited_containers" ]]; then
-            add_warning "Health" "Stopped Docker containers: $(echo "$exited_containers" | tr '\n' ' ')"
-            log_warn "Stopped containers: $exited_containers"
+    # Check Docker containers (non-zero exited, dead, or crash-looping)
+    if command -v docker &>/dev/null && docker info >/dev/null 2>&1; then
+        local bad_containers
+        bad_containers="$(list_unhealthy_stopped_containers)"
+        if [[ -n "$bad_containers" ]]; then
+            _HEALTH_REPORTED_DOCKER_EXITED=true
+            add_warning "Health" "Failed/restarting Docker containers: $(printf '%s\n' "$bad_containers" | tr '\n' ' ')"
+            log_warn "Failed/restarting containers: $bad_containers"
         fi
     fi
 
     # Check Hermes gateway
     if [[ -x "$HERMES_CLI" ]]; then
         if ! gateway_is_running; then
+            _HEALTH_REPORTED_GATEWAY=true
             add_error "Health" "Hermes gateway is not running"
             log_error "Hermes gateway DOWN"
             failures=$((failures + 1))
         fi
     fi
 
-    # Check disk space
+    # Check disk space (-P enforces POSIX single-line output even on long LVM paths)
     local disk_usage
-    disk_usage="$(df -h / | awk 'NR==2 {print $5}' | tr -d '%')"
-    if (( disk_usage > 90 )); then
-        add_error "Health" "Disk usage at ${disk_usage}% on /"
-        log_error "Critical disk usage: ${disk_usage}%"
-        failures=$((failures + 1))
-    elif (( disk_usage > 80 )); then
-        add_warning "Health" "Disk usage at ${disk_usage}% on /"
+    disk_usage="$(LC_ALL=C df -P / 2>/dev/null | awk 'NR==2 {print $5}' | tr -d '%')"
+    if [[ "$disk_usage" =~ ^[0-9]+$ ]]; then
+        if (( disk_usage > 90 )); then
+            _HEALTH_REPORTED_DISK=true
+            add_error "Health" "Disk usage at ${disk_usage}% on /"
+            log_error "Critical disk usage: ${disk_usage}%"
+            failures=$((failures + 1))
+        elif (( disk_usage > 80 )); then
+            _HEALTH_REPORTED_DISK=true
+            add_warning "Health" "Disk usage at ${disk_usage}% on /"
+        fi
     fi
 
     # Check memory
     local mem_avail
-    mem_avail="$(free -m | awk '/^Mem:/ {print $7}')"
-    if (( mem_avail < 256 )); then
+    mem_avail="$(LC_ALL=C free -m 2>/dev/null | awk '/^Mem:/ {print $7}')"
+    if [[ "$mem_avail" =~ ^[0-9]+$ ]] && (( mem_avail < 256 )); then
+        _HEALTH_REPORTED_MEMORY=true
         add_warning "Health" "Low available memory: ${mem_avail}MB"
     fi
 
     # Check load average
-    local load1
-    load1="$(awk '{print $1}' /proc/loadavg)"
-    local load1_x100
-    load1_x100="$(awk '{printf "%d", $1 * 100}' /proc/loadavg)"
-    local cpu_count
-    cpu_count="$(nproc)"
-    if (( load1_x100 > cpu_count * 200 )); then
+    local load1 load1_x100 cpu_count
+    load1="$(LC_ALL=C awk '{print $1}' /proc/loadavg 2>/dev/null || true)"
+    load1_x100="$(LC_ALL=C awk '{printf "%d", $1 * 100}' /proc/loadavg 2>/dev/null || true)"
+    cpu_count="$(nproc 2>/dev/null || printf '1')"
+    if [[ "$load1_x100" =~ ^[0-9]+$ && "$cpu_count" =~ ^[0-9]+$ ]] && (( cpu_count > 0 && load1_x100 > cpu_count * 200 )); then
         add_warning "Health" "High load average: ${load1} (CPUs: ${cpu_count})"
     fi
 
@@ -1307,7 +1728,7 @@ diag_finding() {
 #   - dpkg package integrity (dpkg --audit)
 #   - Broken dependencies (apt-get check)
 #   - systemd journal errors in the last 30 minutes
-#   - Network reachability (default gateway + DNS resolution)
+#   - Network reachability (default gateway + HTTPS fallback + DNS resolution)
 #   - Listening ports summary (unexpected services)
 #   - Docker container health for all containers
 #   - Hermes doctor (if available)
@@ -1320,6 +1741,7 @@ run_full_diagnostic() {
 
     local report="$DIAGNOSTIC_REPORT"
     local issues=0
+    mkdir -p "$(dirname "$report")" 2>/dev/null || true
     : > "$report"
 
     {
@@ -1346,9 +1768,9 @@ run_full_diagnostic() {
     fi
 
     # 2. Broken dependencies
-    local apt_check
-    apt_check="$(apt-get check 2>&1 || true)"
-    if echo "$apt_check" | grep -qiE 'broken|error|problem'; then
+    local apt_check apt_check_rc=0
+    apt_check="$(timeout --signal=TERM --kill-after=15s 120 apt-get check 2>&1)" || apt_check_rc=$?
+    if (( apt_check_rc != 0 )) || printf '%s\n' "$apt_check" | grep -qiE 'broken|unmet dependencies|^E:'; then
         echo "--- apt-get check (ISSUES) ---" >> "$report"
         echo "$apt_check" >> "$report"
         echo "" >> "$report"
@@ -1367,15 +1789,17 @@ run_full_diagnostic() {
         echo "$failed_units" >> "$report"
         echo "" >> "$report"
         issues=$((issues + 1))
-        diag_finding systemd warning "Failed systemd units detected"
+        if [[ "$_HEALTH_REPORTED_SYSTEMD" != "true" ]]; then
+            diag_finding systemd warning "Failed systemd units detected"
+        fi
     else
         echo "--- systemd Failed Units: None ---" >> "$report"
         echo "" >> "$report"
     fi
 
-    # 4. systemd journal errors in last 30 min
+    # 4. systemd journal errors in last 30 min (-q suppresses "-- No entries --")
     local journal_errors
-    journal_errors="$(journalctl --since '30 min ago' --no-pager \
+    journal_errors="$(journalctl -q --since '30 min ago' --no-pager \
         -p err 2>/dev/null | tail -50 || true)"
     if [[ -n "$journal_errors" ]]; then
         echo "--- Journal Errors (last 30 min, up to 50 lines) ---" >> "$report"
@@ -1389,7 +1813,7 @@ run_full_diagnostic() {
     fi
 
     # 5. Docker container health
-    if command -v docker &>/dev/null; then
+    if command -v docker &>/dev/null && docker info >/dev/null 2>&1; then
         local docker_ps
         docker_ps="$(docker ps -a --format \
             'table {{.Names}}\t{{.Status}}\t{{.Image}}' 2>/dev/null || true)"
@@ -1406,22 +1830,23 @@ run_full_diagnostic() {
             echo "$unhealthy" >> "$report"
             echo "" >> "$report"
             issues=$((issues + 1))
-            diag_finding docker warning "Unhealthy Docker containers: $(echo "$unhealthy" | tr '\n' ' ')"
+            diag_finding docker warning "Unhealthy Docker containers: $(printf '%s\n' "$unhealthy" | tr '\n' ' ')"
         fi
 
-        # Check for exited containers that should be running
+        # Check for non-zero exited, dead, or crash-looping containers
         local exited
-        exited="$(docker ps -a --filter 'status=exited' --filter 'status=dead' \
-            --format '{{.Names}} ({{.Status}})' 2>/dev/null || true)"
+        exited="$(list_unhealthy_stopped_containers)"
         if [[ -n "$exited" ]]; then
-            echo "--- Exited/Dead Docker Containers ---" >> "$report"
+            echo "--- Failed/Restarting Docker Containers ---" >> "$report"
             echo "$exited" >> "$report"
             echo "" >> "$report"
             issues=$((issues + 1))
-            diag_finding docker warning "Exited/dead Docker containers detected"
+            if [[ "$_HEALTH_REPORTED_DOCKER_EXITED" != "true" ]]; then
+                diag_finding docker warning "Failed/restarting Docker containers detected"
+            fi
         fi
     else
-        echo "--- Docker: Not installed ---" >> "$report"
+        echo "--- Docker: Not installed or not running ---" >> "$report"
         echo "" >> "$report"
     fi
 
@@ -1432,15 +1857,20 @@ run_full_diagnostic() {
         else
             echo "--- Hermes Gateway: DOWN ---" >> "$report"
             issues=$((issues + 1))
-            diag_finding hermes error "Hermes gateway is DOWN"
+            if [[ "$_HEALTH_REPORTED_GATEWAY" != "true" ]]; then
+                diag_finding hermes error "Hermes gateway is DOWN"
+            fi
         fi
 
-        local hermes_doctor
-        hermes_doctor="$(run_hermes_with_timeout doctor --fix 2>&1 || true)"
+        local hermes_doctor doctor_rc=0
+        hermes_doctor="$(run_hermes_with_timeout doctor --fix 2>&1)" || doctor_rc=$?
         echo "--- Hermes Doctor (--fix) ---" >> "$report"
         echo "$hermes_doctor" >> "$report"
         echo "" >> "$report"
-        if echo "$hermes_doctor" | grep -qiE 'fail|error|not found|missing'; then
+        # Check exit code first; avoid false positives on "0 failed" / "0 errors" / "no errors"
+        if (( doctor_rc != 0 )) || printf '%s\n' "$hermes_doctor" \
+            | grep -viE '\b0[[:space:]]+(fail|error)|no[[:space:]]+(fail|error)' \
+            | grep -qiE '^\s*(✗|❌|\[?FAIL\]?|\[?ERROR\]?)|\bfailed\b'; then
             issues=$((issues + 1))
             diag_finding hermes warning "Hermes doctor reported problems"
         fi
@@ -1454,13 +1884,19 @@ run_full_diagnostic() {
     df -h >> "$report" 2>&1
     echo "" >> "$report"
     local root_usage
-    root_usage="$(df -h / | awk 'NR==2 {print $5}' | tr -d '%')"
-    if [[ -n "$root_usage" ]] && (( root_usage > 90 )); then
-        issues=$((issues + 1))
-        diag_finding disk error "Disk usage critical: ${root_usage}% on /"
-    elif [[ -n "$root_usage" ]] && (( root_usage > 80 )); then
-        issues=$((issues + 1))
-        diag_finding disk warning "Disk usage high: ${root_usage}% on /"
+    root_usage="$(LC_ALL=C df -P / 2>/dev/null | awk 'NR==2 {print $5}' | tr -d '%')"
+    if [[ "$root_usage" =~ ^[0-9]+$ ]]; then
+        if (( root_usage > 90 )); then
+            issues=$((issues + 1))
+            if [[ "$_HEALTH_REPORTED_DISK" != "true" ]]; then
+                diag_finding disk error "Disk usage critical: ${root_usage}% on /"
+            fi
+        elif (( root_usage > 80 )); then
+            issues=$((issues + 1))
+            if [[ "$_HEALTH_REPORTED_DISK" != "true" ]]; then
+                diag_finding disk warning "Disk usage high: ${root_usage}% on /"
+            fi
+        fi
     fi
 
     # 8. Memory
@@ -1468,23 +1904,29 @@ run_full_diagnostic() {
     free -h >> "$report" 2>&1
     echo "" >> "$report"
     local mem_avail
-    mem_avail="$(free -m | awk '/^Mem:/ {print $7}')"
-    if [[ -n "$mem_avail" ]] && (( mem_avail < 256 )); then
+    mem_avail="$(LC_ALL=C free -m 2>/dev/null | awk '/^Mem:/ {print $7}')"
+    if [[ "$mem_avail" =~ ^[0-9]+$ ]] && (( mem_avail < 256 )); then
         issues=$((issues + 1))
-        diag_finding memory warning "Low available memory: ${mem_avail}MB"
+        if [[ "$_HEALTH_REPORTED_MEMORY" != "true" ]]; then
+            diag_finding memory warning "Low available memory: ${mem_avail}MB"
+        fi
     fi
 
-    # 9. Network: default gateway reachability
+    # 9. Network: default gateway reachability (with HTTPS fallback for cloud
+    # VPSes whose hypervisor drops ICMP to the virtual router)
     local default_gw
     default_gw="$(ip route show default 2>/dev/null | awk '{print $3; exit}' || true)"
     if [[ -n "$default_gw" ]]; then
         echo "--- Network: Gateway ($default_gw) ---" >> "$report"
         if ping -c 1 -W 3 "$default_gw" >/dev/null 2>&1; then
-            echo "Gateway reachable: YES" >> "$report"
+            echo "Gateway reachable (ICMP): YES" >> "$report"
+        elif curl -sSf --connect-timeout 5 --max-time 10 -o /dev/null https://deb.debian.org 2>/dev/null \
+            || curl -sSf --connect-timeout 5 --max-time 10 -o /dev/null https://api.github.com 2>/dev/null; then
+            echo "Gateway ICMP blocked; outbound HTTPS reachability: YES" >> "$report"
         else
-            echo "Gateway reachable: NO" >> "$report"
+            echo "Gateway reachable: NO (ICMP and HTTPS probe failed)" >> "$report"
             issues=$((issues + 1))
-            diag_finding network warning "Default gateway ($default_gw) unreachable"
+            diag_finding network warning "Network connectivity check failed (gateway $default_gw and outbound HTTPS unreachable)"
         fi
     else
         echo "--- Network: No default gateway ---" >> "$report"
@@ -1495,8 +1937,8 @@ run_full_diagnostic() {
 
     # 10. DNS resolution
     echo "--- DNS Resolution ---" >> "$report"
-    if nslookup github.com >/dev/null 2>&1 || \
-       getent hosts github.com >/dev/null 2>&1; then
+    if timeout --signal=TERM --kill-after=5s 10 getent hosts github.com >/dev/null 2>&1 \
+        || timeout --signal=TERM --kill-after=5s 10 nslookup github.com >/dev/null 2>&1; then
         echo "DNS resolution: OK" >> "$report"
     else
         echo "DNS resolution: FAILED" >> "$report"
@@ -1537,35 +1979,71 @@ run_full_diagnostic() {
 # ─── Compulsory reboot (end of run) ──────────────────────────────────────────
 
 schedule_compulsory_reboot() {
-    notify_telegram \
-        "[${HOSTNAME_LABEL}] Compulsory reboot scheduled in ${REBOOT_DELAY} minutes. Cancel with: shutdown -c"
+    case "$REBOOT_MODE" in
+        never)
+            log_info "Reboot skipped (REBOOT_MODE=never)"
+            return 0
+            ;;
+        required)
+            if ! reboot_is_required; then
+                log_info "No reboot required (REBOOT_MODE=required)"
+                return 0
+            fi
+            ;;
+        always)
+            ;;
+        *)
+            add_error "Configuration" "Invalid REBOOT_MODE: $REBOOT_MODE (expected always|required|never)"
+            return 1
+            ;;
+    esac
 
-    if ! shutdown -r "+${REBOOT_DELAY}" \
-        "Compulsory reboot after controlled system update"; then
-        add_error "OS" "Failed to schedule compulsory reboot"
+    local delay="$REBOOT_DELAY"
+    if [[ ! "$delay" =~ ^[0-9]+$ ]]; then
+        log_warn "Invalid REBOOT_DELAY='$delay' — defaulting to 5 minutes"
+        delay=5
+    fi
+
+    local reason="Compulsory reboot after controlled system update"
+    if [[ "$REBOOT_MODE" == "required" ]]; then
+        reason="Reboot required after controlled system update"
+    fi
+
+    if ! shutdown -r "+${delay}" "$reason"; then
+        add_error "OS" "Failed to schedule reboot"
         return 1
     fi
 
-    log_info "Compulsory reboot scheduled in ${REBOOT_DELAY} minutes"
+    log_info "Reboot scheduled in ${delay} minutes (REBOOT_MODE=${REBOOT_MODE})"
+    local esc_host
+    esc_host="$(html_escape "$HOSTNAME_LABEL")"
+    notify_telegram \
+        "[${esc_host}] Reboot scheduled in ${delay} minutes (${REBOOT_MODE}). Cancel with: shutdown -c"
 }
 
 # ─── Main ────────────────────────────────────────────────────────────────────
 
-main() {
-    # Setup
-    mkdir -p "$LOG_DIR"
-    # Start fresh log file
-    : > "$LOG_FILE"
-
-    # Log rotation: delete old log files
-    if [[ "${LOG_RETENTION_DAYS:-0}" -gt 0 ]]; then
-        find "$LOG_DIR" -name "auto-update-*.log" -mtime "+${LOG_RETENTION_DAYS}" -delete 2>/dev/null || true
-        log_info "Cleaned up log files older than ${LOG_RETENTION_DAYS} days"
+_TEE_PID=""
+flush_and_exit() {
+    local code="${1:-0}"
+    if [[ -n "$_TEE_PID" ]]; then
+        exec >&- 2>&-
+        wait "$_TEE_PID" 2>/dev/null || true
     fi
+    exit "$code"
+}
 
-    # Redirect all output to LOG_FILE (and create last-run.log as a symlink)
+main() {
+    # Acquire the exclusive flock BEFORE touching log files or last-run.log so
+    # a rejected concurrent invocation never clobbers the active run's symlink.
+    acquire_lock
+
+    # Setup logging
+    mkdir -p "$LOG_DIR"
+    : > "$LOG_FILE"
     ln -sfn "$(basename "$LOG_FILE")" "$LAST_LOG"
     exec > >(tee -a "$LOG_FILE") 2>&1
+    _TEE_PID=$!
 
     log_info "========================================"
     log_info "Controlled System Update - $(date)"
@@ -1573,30 +2051,44 @@ main() {
     log_info "Platform: ${OS_ID} ${OS_VERSION_ID} (${OS_CODENAME}) ${HOST_ARCH}/${DPKG_ARCH}, apt ${APT_MAJOR}.x, kernel $(uname -r)"
     log_info "========================================"
 
-    if ! command -v apt-get &>/dev/null; then
-        log_error "apt-get not found — this script supports Debian/Ubuntu only"
-        notify_telegram "<b>[$HOSTNAME_LABEL] System Update ABORTED</b>\napt-get not found; Debian/Ubuntu required."
-        exit 1
+    # Log rotation: delete old log files
+    if [[ "${LOG_RETENTION_DAYS:-0}" =~ ^[0-9]+$ ]] && (( LOG_RETENTION_DAYS > 0 )); then
+        find "$LOG_DIR" -name "auto-update-*.log" -mtime "+${LOG_RETENTION_DAYS}" -delete 2>/dev/null || true
+        log_info "Cleaned up log files older than ${LOG_RETENTION_DAYS} days"
     fi
 
-    acquire_lock
+    if ! command -v apt-get &>/dev/null; then
+        log_error "apt-get not found — this script supports Debian/Ubuntu only"
+        local esc_host
+        esc_host="$(html_escape "$HOSTNAME_LABEL")"
+        notify_telegram "<b>[${esc_host}] System Update ABORTED</b>"$'\n'"apt-get not found; Debian/Ubuntu required."
+        flush_and_exit 1
+    fi
 
     # Run all update phases (each function handles its own errors via add_error/add_warning)
-    update_os_packages
-    update_snap_packages
-    update_docker_images
-    update_hermes_agent
-    update_hermes_skills
+    update_os_packages || true
+    update_snap_packages || true
+    update_docker_images || true
+    update_hermes_agent || true
+    update_hermes_skills || true
     verify_required_hermes_skills || true
-    update_python_packages
-    update_npm_packages
+    update_python_packages || true
+    update_npm_packages || true
     update_hindsight || true
 
     # Health checks
-    run_health_checks
+    run_health_checks || true
 
-    # Full diagnostic (reporting only)
-    run_full_diagnostic || true
+    # Full diagnostic (reporting only, controlled by DIAGNOSTIC_ENABLED)
+    if [[ "$DIAGNOSTIC_ENABLED" == "true" ]]; then
+        run_full_diagnostic || true
+    else
+        log_info "Full diagnostic disabled (DIAGNOSTIC_ENABLED=${DIAGNOSTIC_ENABLED}), skipping"
+    fi
+
+    # Schedule reboot after all updates, health checks, and diagnostics are done
+    # (before building summary so any reboot-scheduling error is reported).
+    schedule_compulsory_reboot || true
 
     # Final assessment
     log_info "========================================"
@@ -1614,46 +2106,44 @@ main() {
         has_warnings=true
     fi
 
-    # Compulsory reboot after all updates and health checks are done
-    schedule_compulsory_reboot
-
-    local header
-    header="\nTime: $(date '+%Y-%m-%d %H:%M:%S %Z')"
-    header+="\nPlatform: ${OS_ID} ${OS_VERSION_ID} ${DPKG_ARCH}"
+    local esc_host esc_log header
+    esc_host="$(html_escape "$HOSTNAME_LABEL")"
+    esc_log="$(html_escape "$LOG_FILE")"
+    header=$'\n'"Time: $(date '+%Y-%m-%d %H:%M:%S %Z')"
+    header+=$'\n'"Platform: ${OS_ID} ${OS_VERSION_ID} ${DPKG_ARCH}"
 
     if $has_errors; then
         local message
-        message="<b>[$HOSTNAME_LABEL] System Update FAILED</b>"
+        message="<b>[${esc_host}] System Update FAILED</b>"
         message+="$header"
-        message+="\n"
-        message+="$ERRORS"
+        message+=$'\n'"$ERRORS"
         if $has_warnings; then
-            message+="\n<b>Warnings:</b>"
+            message+=$'\n'$'\n'"<b>Warnings:</b>"
             message+="$WARNINGS"
         fi
-        message+="\n\nLog: $LOG_FILE"
+        message+=$'\n'$'\n'"Log: ${esc_log}"
         log_error "Update completed with errors - sending Telegram notification"
         notify_telegram "$message"
-        exit 1
+        flush_and_exit 1
     elif $has_warnings; then
         if [[ "$NOTIFY_LEVEL" == "error" ]]; then
             log_info "Update completed with warnings - suppressed (NOTIFY_LEVEL=error)"
-            exit 0
+            flush_and_exit 0
         fi
         local message
-        message="<b>[$HOSTNAME_LABEL] System Update Completed with Warnings</b>"
+        message="<b>[${esc_host}] System Update Completed with Warnings</b>"
         message+="$header"
-        message+="$WARNINGS"
-        message+="\n\nLog: $LOG_FILE"
+        message+=$'\n'"$WARNINGS"
+        message+=$'\n'$'\n'"Log: ${esc_log}"
         log_warn "Update completed with warnings - sending Telegram notification"
         notify_telegram "$message"
-        exit 0
+        flush_and_exit 0
     else
         if [[ "$NOTIFY_LEVEL" == "always" ]]; then
-            notify_telegram "<b>[$HOSTNAME_LABEL] System Update OK</b>${header}\n\nNo issues found."
+            notify_telegram "<b>[${esc_host}] System Update OK</b>${header}"$'\n'$'\n'"No issues found."
         fi
         log_info "Update completed successfully - no issues"
-        exit 0
+        flush_and_exit 0
     fi
 }
 

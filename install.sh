@@ -55,34 +55,41 @@ echo "  -> EDIT ${CONFIG_DIR}/auto-update.conf to set your Telegram bot token an
 echo "[3/5] Installing systemd units"
 install -Dm644 "${SCRIPT_DIR}/systemd/controlled-system-update.service" \
     /etc/systemd/system/controlled-system-update.service
+if [[ "$INSTALL_PREFIX" != "/usr/local" ]]; then
+    sed -i "s|^ExecStart=/usr/local/bin/auto-update.sh$|ExecStart=${INSTALL_PREFIX}/bin/auto-update.sh|" \
+        /etc/systemd/system/controlled-system-update.service
+fi
 install -Dm644 "${SCRIPT_DIR}/systemd/controlled-system-update.timer" \
     /etc/systemd/system/controlled-system-update.timer
 systemctl daemon-reload
 echo "  -> Installed service + timer"
 
-# 4. Create log directory
-echo "[4/5] Creating log directory"
-mkdir -p /var/log/controlled-system-update
+# 4. Create log and state directories
+echo "[4/5] Creating log and state directories"
+install -d -m 750 /var/log/controlled-system-update
+install -d -m 750 /var/lib/controlled-system-update
 echo "  -> /var/log/controlled-system-update/"
+echo "  -> /var/lib/controlled-system-update/"
 
-# 5. Enable timer
+# 5. Enable and restart timer (restart picks up any OnCalendar schedule changes)
 echo "[5/5] Enabling timer"
 systemctl enable controlled-system-update.timer
-systemctl start controlled-system-update.timer
-echo "  -> Timer enabled and started"
+systemctl restart controlled-system-update.timer
+echo "  -> Timer enabled and restarted"
 
 echo
 echo "=== Installation Complete ==="
 echo
 echo "Next steps:"
 echo "  1. Edit ${CONFIG_DIR}/auto-update.conf — set TG_BOT_TOKEN and TG_CHAT_ID"
-echo "  2. Test manually: ${INSTALL_PREFIX}/bin/auto-update.sh"
-echo "  3. Check timer:  systemctl status controlled-system-update.timer"
-echo "  4. View logs:    journalctl -u controlled-system-update -f"
-echo "  5. Check next run: systemctl list-timers controlled-system-update"
+echo "  2. Test via systemd (preferred): sudo systemctl start controlled-system-update.service"
+echo "     Or dry-test without reboot:   sudo REBOOT_MODE=never ${INSTALL_PREFIX}/bin/auto-update.sh"
+echo "  3. Check timer:     systemctl status controlled-system-update.timer"
+echo "  4. View logs:       journalctl -u controlled-system-update -f"
+echo "  5. Check next run:  systemctl list-timers controlled-system-update"
 echo
 echo "To uninstall:"
 echo "  systemctl disable --now controlled-system-update.timer"
-echo "  rm ${INSTALL_PREFIX}/bin/auto-update.sh"
-echo "  rm /etc/systemd/system/controlled-system-update.{service,timer}"
+echo "  rm -f ${INSTALL_PREFIX}/bin/auto-update.sh"
+echo "  rm -f /etc/systemd/system/controlled-system-update.{service,timer}"
 echo "  systemctl daemon-reload"

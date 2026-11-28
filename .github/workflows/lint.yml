@@ -14,7 +14,7 @@ jobs:
         uses: ludeeus/action-shellcheck@1.1.0
         with:
           severity: warning
-          additional_files: scripts/auto-update.sh e2e-test.sh install.sh tests/gateway-guard-test.sh
+          additional_files: scripts/auto-update.sh e2e-test.sh install.sh tests/gateway-guard-test.sh tests/unit-test.sh
 
   gateway-guard:
     runs-on: ubuntu-latest
@@ -22,6 +22,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Unit-test the gateway restart deadlock guard
         run: bash tests/gateway-guard-test.sh
+      - name: Run core unit tests
+        run: bash tests/unit-test.sh
 
   syntax-matrix:
     # The script must parse and gate correctly on every supported Ubuntu LTS,
@@ -44,8 +46,11 @@ jobs:
           bash -n install.sh
           bash -n e2e-test.sh
           bash -n tests/gateway-guard-test.sh
-      - name: Gateway guard on this platform
-        run: bash tests/gateway-guard-test.sh
+          bash -n tests/unit-test.sh
+      - name: Gateway guard and unit tests on this platform
+        run: |
+          bash tests/gateway-guard-test.sh
+          bash tests/unit-test.sh
 
   systemd-units:
     runs-on: ubuntu-latest
